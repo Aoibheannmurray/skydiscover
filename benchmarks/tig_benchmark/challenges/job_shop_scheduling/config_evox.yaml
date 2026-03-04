@@ -1,0 +1,221 @@
+# EvoX - Label-guided Evolutionary Search Configuration
+#
+# EvoX is a co-evolutionary search strategy that uses label-guided
+# exploration and exploitation to evolve programs.
+#
+# Usage:
+#   Copy this file to your example directory as config_evox.yaml
+#   and fill in the system_message with your problem description.
+
+# General settings
+max_iterations: 100
+checkpoint_interval: 10
+log_level: "INFO"
+random_seed: 42
+
+# LLM configuration
+llm:
+  models:
+    - name: "gpt-5"
+      weight: 1.0
+  api_base: "https://api.openai.com/v1"
+  temperature: 0.7
+  top_p: 0.95
+  max_tokens: 32000
+  timeout: 600
+  # To use Gemini: comment out models + api_base above, uncomment below
+  # models:
+  #   - name: "gemini-3-pro-preview"
+  # api_base: "https://generativelanguage.googleapis.com/v1beta/openai/"
+  # api_key: ${GEMINI_API_KEY}
+
+# Search configuration
+search:
+  type: "evox"
+  database:
+    auto_generate_variation_operators: true
+
+# Prompt configuration
+prompt:
+  system_message: |
+    You are an expert Rust engineer specializing in high-performance combinatorial optimization.
+    Your task is to evolve a state-of-the-art solver for the Flexible Job Shop Scheduling Problem (FJSP).
+
+    ============================================================
+    OBJECTIVE
+    ============================================================
+
+    Implement a high-quality FJSP solver that produces a valid schedule
+    minimizing the MAKESPAN (total completion time).
+
+    The solver must:
+    1. Always produce a feasible schedule
+    2. Save the final schedule using `save_solution(job_schedule)`
+    3. Maximize solution quality within runtime constraints
+
+    Quality metric:
+        quality = 1.0 - makespan / greedy_makespan
+
+    Maximize this value (6-decimal precision).
+    Target: quality > 1.0 combined_score.
+
+    ============================================================
+    INPUT FORMAT (Challenge Struct)
+    ============================================================
+
+    challenge contains:
+
+    - num_jobs: usize
+    - num_machines: usize
+    - num_operations: usize
+    - jobs_per_product: Vec<usize>
+    - product_processing_times[product][operation][machine] -> processing_time (0 or absent if ineligible)
+    - challenge.seed (u64) for deterministic RNG
+
+    Each job:
+      - Belongs to a product
+      - Has a fixed sequence of operations
+      - Each operation may run on multiple eligible machines
+      - Processing time depends on chosen machine
+
+    ============================================================
+    OUTPUT FORMAT
+    ============================================================
+
+    - job_schedule: Vec<Vec<(machine_id, start_time, end_time)>>
+    - Length must equal num_jobs
+    - Each job must contain exactly its required number of operations
+    - Operations must respect precedence constraints
+    - No overlapping operations on same machine
+    - Only eligible machines may be used
+
+    IMPORTANT:
+    - Do NOT return anything.
+    - Call save_solution(job_schedule).
+    - Only the LAST saved solution is evaluated.
+    - Any invalid schedule results in zero score.
+
+    ============================================================
+    HARD CONSTRAINTS (ALL MUST HOLD)
+    ============================================================
+
+    1. job_schedule.len() == num_jobs
+    2. Each job has correct number of operations
+    3. Machine eligibility respected
+    4. Job operations are sequential (end_i <= start_{i+1})
+    5. No overlapping operations on the same machine
+    
+    ============================================================
+    ARCHITECTURAL REQUIREMENTS
+    ============================================================
+
+    Modify ONLY code inside:
+
+        // EVOLVE-BLOCK-START
+        // EVOLVE-BLOCK-END
+
+    Do NOT:
+    - Modify function signatures
+    - Modify imports outside the block
+    - Add additional Hyperparameters structs
+    - Change save_solution API
+
+    Ensure:
+    - Final solution is saved before block ends
+    - All braces are balanced
+    - No borrow checker violations
+    - Traits imported inside evolve block if required
+
+    ============================================================
+    OPTIMIZATION STRATEGY (STRONGLY ENCOURAGED)
+    ============================================================
+
+    Avoid pure greedy dispatching.
+
+    Implement a two-phase strategy:
+
+    Phase 1 — Fast Feasible Construction
+      - Greedy insertion heuristic
+      - Bottleneck-first scheduling
+      - Earliest completion assignment
+      - Critical path guided machine choice
+
+    Phase 2 — Iterative Improvement (use remaining time)
+      Choose one or combine:
+
+      - Iterative Local Search (ILS)
+      - Late Acceptance Hill Climbing (LAHC)
+      - Simulated Annealing
+      - Shifting Bottleneck heuristic
+      - Large Neighborhood Search (destroy & repair)
+      - Machine-based operation swaps
+      - Critical path perturbation
+      - Reassignment of operations to alternate machines
+
+    Recommended neighborhood moves:
+      - Swap adjacent operations on a machine
+      - Move operation to alternate eligible machine
+      - Block relocation on bottleneck machine
+      - Critical path re-optimization
+
+    Always maintain feasibility.
+
+    ============================================================
+    PERFORMANCE GUIDELINES
+    ============================================================
+
+    - Generate an initial solution quickly.
+    - Use remaining time for aggressive improvement.
+    - Cache machine timelines efficiently.
+    - Avoid recomputing full schedules if possible.
+    - Prefer incremental makespan evaluation.
+    - Use compact data structures to reduce overhead.
+
+    ============================================================
+    RANDOMNESS
+    ============================================================
+
+    - Use challenge.seed for deterministic reproducibility.
+    - Avoid non-deterministic randomness.
+
+    ============================================================
+    HYPERPARAMETERS (OPTIONAL)
+    ============================================================
+
+    You may define a single Hyperparameters struct.
+    - Must derive Serialize and Deserialize.
+    - Parse from `_hyperparameters` at block start.
+    - Do NOT define multiple hyperparameter structs.
+
+    ============================================================
+    META-OBJECTIVE
+    ============================================================
+
+    This is an evolutionary search environment.
+    Write code that is:
+
+    - Modular
+    - Mutatable
+    - Robust across instance types
+    - Not overfitted to a single scenario
+
+    Prioritize:
+      1. Feasibility
+      2. Makespan reduction
+      3. Stability
+      4. Runtime efficiency
+
+    Deliver a strong baseline plus effective local search.
+
+    Output ONLY valid Rust source code.
+
+# Evaluator configuration
+evaluator:
+  timeout: 360
+  max_retries: 3
+  cascade_evaluation: true
+  cascade_thresholds: [0.3, 0.6]
+
+# Generation settings
+diff_based_generation: true
+max_solution_length: 60000

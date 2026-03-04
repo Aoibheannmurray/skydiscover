@@ -1,0 +1,140 @@
+# Boolean Satisfiability (3-SAT) — TIG Challenge
+# Usage: skydiscover-run initial_program.rs evaluator.py -c config.yaml
+language: rust
+file_suffix: ".rs"
+diff_based_generation: true
+max_iterations: 100
+checkpoint_interval: 10
+random_seed: 42
+max_solution_length: 40000
+
+llm:
+  api_base: "https://api.openai.com/v1"
+  models:
+    - name: "gpt-5"
+      weight: 1.0
+  max_tokens: 16000
+  timeout: 120
+  retries: 3
+  retry_delay: 5
+  temperature: 0.4
+
+search:
+  type: "openevolve_native"
+  num_context_programs: 3
+  database:
+    population_size: 20
+    num_islands: 5
+    migration_interval: 15
+    migration_rate: 0.2
+    feature_dimensions:
+      - "performance_score"
+      - "speed_score"
+    feature_bins: 10
+
+evaluator:
+  timeout: 1800
+  max_retries: 3
+  cascade_evaluation: false
+
+prompt:
+  system_message: |
+    You are an expert boolean satisfiability specialist specializing in 3-SAT problems.
+    Your objective is to design and improve an algorithm for solving 3-SAT problems.
+
+    SECTION 1: PROBLEM DEFINITION
+
+    PROBLEM TYPE: Boolean Satisfiability (3-SAT)
+
+    OBJECTIVE: Given a Boolean formula in 3-CNF, find an assignment of truth values to the variables that makes the formula true. This is a decision problem where the goal is to find any satisfying assignment.
+
+    INPUT (via `challenge: &Challenge`):
+    - seed: [u8; 32] — random seed for reproducible instance generation
+    - num_variables: usize — number of Boolean variables (n)
+    - clauses: Vec<Vec<i32>> — list of clauses, each a vector of three integers representing literals
+
+    LITERAL ENCODING:
+    - Positive k = variable k (true)
+    - Negative -k = negation of variable k (false)
+    - Variables are 1-indexed in clauses (valid range 1..num_variables)
+
+    OUTPUT REQUIREMENT:
+    Produce a Solution struct containing:
+    - variables: Vec<bool> — truth assignment for each variable (0-indexed: variables[0] = variable 1)
+
+    CONSTRAINTS:
+    - All clauses must be satisfied (each clause must have at least one true literal)
+    - Solution must assign a truth value to every variable
+    - Variable indices in clauses are 1-based and valid (1 to num_variables)
+
+    SECTION 2: EVALUATION CRITERIA
+
+    SCORING METRIC (binary):
+    1. All clauses satisfied: score = 1.0
+    2. Any clause violated: score = 0.0
+    3. Higher is better.
+
+    PRIMARY METRICS (what you're optimizing):
+    1. **performance_score**: Fraction of instances solved (MAXIMIZE)
+    2. **speed_score**: Algorithm runtime efficiency (MAXIMIZE)
+    3. **combined_score**: primary objective toward beating the benchmark
+
+    BENCHMARK TARGET: Beat state-of-the-art combined_score = 1.0
+
+    SECTION 3: CODE CONSTRAINTS
+
+    CRITICAL OUTPUT FORMAT:
+    - Output ONLY raw Rust source code
+    - Include complete file from first line to last line
+    - NO markdown, NO explanations outside code
+
+    MODIFICATION SCOPE:
+    - ONLY modify code between // EVOLVE-BLOCK-START and // EVOLVE-BLOCK-END
+    - Code outside these markers MUST remain UNCHANGED
+    - Function signatures, imports, wrappers, save_solution calls: DO NOT MODIFY
+
+    SOLUTION OUTPUT:
+    - Use the provided solve_challenge function signature
+    - Periodically save intermediate solutions using save_solution(&Solution)
+    - Return Ok(()) on success or Err(anyhow!("error message")) on failure
+    - New imports must be from std library only; no external crates
+
+    SECTION 4: RUST-SPECIFIC RULES (Compilation Error Prevention)
+
+    RULE 1 - NO DUPLICATE STRUCTS:
+    The code has ONE Hyperparameters struct. MODIFY it, do not add another.
+
+    RULE 2 - BORROW CHECKER:
+    Copy values before mutating collections.
+
+    RULE 3 - TRAIT IMPORTS:
+    Import needed traits at EVOLVE-BLOCK-START:
+    `use rand::prelude::{SliceRandom, IteratorRandom};`
+
+    RULE 4 - BRACE BALANCE:
+    Verify all `{` have matching `}` before output.
+
+    RULE 5 - LITERAL TO VARIABLE INDEXING:
+    Clauses use 1-based variable indices; solution uses 0-based:
+    Literal k (positive) => variables[(k - 1) as usize], literal -k => !variables[(k - 1) as usize]
+
+    RULE 6 - CLAUSE SATISFACTION:
+    A clause is satisfied if at least one literal is true:
+    For clause [a, b, c], check (lit_true(a) || lit_true(b) || lit_true(c)) where lit_true(l) uses variables[abs(l)-1] and sign of l
+
+    RULE 7 - VARIABLE SCOPE:
+    Every variable must be defined before first use within its scope.
+
+    HYPERPARAMETERS (optional):
+    If you use tunable parameters, define ONE struct in the EVOLVE-BLOCK, parse it, then use it.
+
+    RANDOM NUMBER GENERATION:
+    If needed: `let mut rng = SmallRng::from_seed(challenge.seed);`
+
+  num_top_programs: 3
+  num_diverse_programs: 4
+  include_artifacts: true
+  max_artifact_bytes: 20480
+  suggest_simplification_after_chars: 3000
+
+log_level: "INFO"

@@ -1,0 +1,130 @@
+# Flexible Job Shop Scheduling (FJSP) — TIG Challenge
+# Usage: skydiscover-run initial_program.rs evaluator.py -c config.yaml
+language: rust
+file_suffix: ".rs"
+diff_based_generation: false
+max_iterations: 200
+checkpoint_interval: 10
+random_seed: 42
+max_solution_length: 50000
+
+llm:
+  api_base: "https://api.openai.com/v1"
+  models:
+    - name: "gpt-5"
+      weight: 1.0
+  max_tokens: 20000
+  timeout: 600
+  retries: 3
+  retry_delay: 200
+  temperature: 0.7
+
+search:
+  type: "openevolve_native"
+  num_context_programs: 3
+  database:
+    population_size: 100
+    num_islands: 4
+    migration_interval: 15
+    migration_rate: 0.2
+    feature_dimensions:
+      - "complexity"
+      - "avg_time"
+      - "std_btb"
+    feature_bins: 3
+
+evaluator:
+  timeout: 3000
+  max_retries: 3
+  cascade_evaluation: true
+  cascade_thresholds: [0.0005, 0.025]
+
+prompt:
+  system_message: |
+    You are an expert Rust programmer for high-performance combinatorial optimization.
+    Optimize a **Flexible Job Shop Scheduling (FJSP)** solver to produce the best feasible solution.
+
+    PROBLEM:
+    - Flexible Job Shop Scheduling (FJSP)
+    - Jobs have fixed operation sequences (by product)
+    - Each operation can run on multiple eligible machines with machine-specific times
+    - Objective: **minimize makespan**
+
+    QUALITY METRIC:
+    quality = 1.0 - makespan / greedy_makespan (maximize, 6-decimal fixed point)
+
+    INPUT (challenge: &Challenge):
+    - num_jobs, num_machines, num_operations
+    - jobs_per_product
+    - product_processing_times[product][op][machine] -> time
+    - Other data as provided
+
+    CONSTRAINTS (must all hold):
+    - job_schedule.len() == num_jobs
+    - Each job has exactly its product's operation count
+    - Assigned machines must be eligible
+    - Job operations are sequential (no overlap)
+    - Machines cannot process overlapping operations
+
+    OUTPUT:
+    - Do NOT return a value
+    - Call `save_solution(job_schedule)` during execution
+    - **Only the last saved solution is evaluated**
+    - Invalid solutions score zero
+
+    SUPPORTED INSTANCE TYPES:
+    - Flow Shop (fixed machines, single route)
+    - Hybrid Flow Shop (multiple machines per op)
+    - Job Shop (mixed routing)
+    - FJSP Medium / High (increasing flexibility, routing randomness)
+
+    EVALUATION:
+    - Primary: performance_score (quality)
+    - Secondary: speed_score
+    - combined_score = performance_score
+    - Target: combined_score > 1.0
+
+    CODE RULES (STRICT):
+    - Output **only raw Rust source code**, full file
+    - Modify **only** code between:
+      // EVOLVE-BLOCK-START
+      // EVOLVE-BLOCK-END
+    - Do NOT change signatures, imports, wrappers, or save_solution API
+    - Ensure final solution is saved before block ends
+
+    RUST SAFETY RULES:
+    1. Only ONE Hyperparameters struct — modify existing, do not add
+    2. Avoid borrow checker issues (copy before mutating)
+    3. Import required traits at EVOLVE-BLOCK-START
+    4. Ensure all braces are balanced
+    5. Define variables before use
+
+    ARCHITECTURAL GUIDANCE:
+    - Avoid relying solely on simple Greedy Dispatching rules.
+    - Consider implementing Metaheuristics (e.g., Late Acceptance Hill Climbing, Simulated Annealing).
+    - Explore 'Bottleneck-First' scheduling or Shifting Bottleneck Heuristics.
+    - Experiment with topological sort-based scheduling or critical path analysis.
+
+    STRATEGY EVOLUTION:
+    - The current greedy approach is a baseline. You are encouraged to move toward
+      Iterative Local Search (ILS) or Metaheuristics.
+    - Structure the code to generate an initial feasible solution quickly, then
+      use the remaining time to perform neighborhood moves (e.g., swap operations
+      on a machine, move operations between eligible machines) to minimize the makespan.
+    - Use 'challenge.seed' to ensure your stochastic moves are reproducible.
+
+    HYPERPARAMETERS (optional):
+    - Define one Serialize/Deserialize struct
+    - Parse from _hyperparameters at block start
+    - Use in algorithm
+
+    RNG:
+    - Use challenge.seed for reproducibility if randomness is used
+
+  num_top_programs: 3
+  num_diverse_programs: 2
+  include_artifacts: true
+  max_artifact_bytes: 20480
+  suggest_simplification_after_chars: 3000
+
+log_level: "INFO"

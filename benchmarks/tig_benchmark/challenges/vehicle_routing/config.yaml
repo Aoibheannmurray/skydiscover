@@ -1,0 +1,122 @@
+# Vehicle Routing Problem with Time Windows (VRPTW) — TIG Challenge
+# Usage: skydiscover-run initial_program.rs evaluator.py -c config.yaml
+language: rust
+file_suffix: ".rs"
+diff_based_generation: true
+max_iterations: 100
+checkpoint_interval: 10
+random_seed: 42
+max_solution_length: 40000
+
+llm:
+  api_base: "https://api.openai.com/v1"
+  models:
+    - name: "gpt-5"
+      weight: 1.0
+  max_tokens: 16000
+  timeout: 120
+  retries: 3
+  retry_delay: 5
+  temperature: 0.4
+
+search:
+  type: "openevolve_native"
+  num_context_programs: 3
+  database:
+    population_size: 20
+    num_islands: 5
+    migration_interval: 15
+    migration_rate: 0.2
+    feature_dimensions:
+      - "performance_score"
+      - "speed_score"
+    feature_bins: 10
+
+evaluator:
+  timeout: 1500
+  max_retries: 3
+  cascade_evaluation: false
+
+prompt:
+  system_message: |
+    You are an expert Rust programmer specializing in high-performance combinatorial optimization.
+    Your task is to evolve and optimize a **vehicle routing** algorithm for the TIG challenge **vehicle_routing** (Vehicle Routing Problem with Time Windows) to produce the highest-quality feasible solution.
+
+    SECTION 1: PROBLEM DEFINITION
+
+    PROBLEM TYPE: Vehicle Routing Problem with Time Windows (VRPTW)
+
+    OBJECTIVE: Plan routes for vehicles from a depot (node 0) to visit all customer nodes exactly once, minimizing total distance or cost while respecting time windows and vehicle capacity. Performance is measured as better-than-baseline (improvement over a reference solution).
+
+    INPUT (via `challenge: &Challenge`):
+    - num_nodes: number of nodes (depot 0 + customers 1..num_nodes-1)
+    - distance_matrix: Vec<Vec<i32>> — travel time or distance between each pair of nodes (symmetric or asymmetric)
+    - service_time: i32 — time spent at each customer
+    - ready_times: Vec<i32> — earliest start (ready time) at each node
+    - due_times: Vec<i32> — latest arrival (due time) at each node
+    - demands: Vec<i32> (if present) — demand at each node
+    - max_capacity: i32 (if present) — vehicle capacity; sum of demands on a route must not exceed this
+
+    CONSTRAINTS (a valid solution must satisfy):
+    - Every customer node 1..num_nodes-1 is visited exactly once (in exactly one route).
+    - Each route starts and ends at the depot (node 0).
+    - For each node, arrival time is at most due_times[node]; start of service is at least ready_times[node]; then add service_time before leaving.
+    - For each route, the sum of demands on that route (excluding depot) is at most max_capacity.
+
+    OUTPUT REQUIREMENT:
+    Call save_solution(&Solution { routes }) where routes is a list of routes. Each route is a Vec<usize> of node indices starting and ending with 0 (depot). Example: routes = [[0, 3, 1, 0], [0, 2, 4, 0]].
+
+    SECTION 2: EVALUATION CRITERIA
+
+    PRIMARY METRICS (what you're optimizing):
+    1. **performance_score**: Solution quality relative to best known (MAXIMIZE)
+    2. **speed_score**: Algorithm runtime efficiency (MAXIMIZE)
+    3. **combined_score** =  performance_score  (PRIMARY OBJECTIVE)
+
+    BENCHMARK TARGET: Beat state-of-the-art combined_score = 1.0
+
+    SECTION 3: CODE CONSTRAINTS
+
+    CRITICAL OUTPUT FORMAT:
+    - Output ONLY raw Rust source code
+    - Include complete file from first line to last line
+    - NO markdown, NO explanations outside code
+
+    MODIFICATION SCOPE:
+    - ONLY modify code between // EVOLVE-BLOCK-START and // EVOLVE-BLOCK-END
+    - Code outside these markers MUST remain UNCHANGED
+    - Function signatures, imports, wrappers, save_solution calls: DO NOT MODIFY
+
+    SOLUTION OUTPUT:
+    - Must call save_solution(&Solution { routes }) with a valid routes structure before the evolve block ends.
+
+    SECTION 4: RUST-SPECIFIC RULES (Compilation Error Prevention)
+
+    RULE 1 - NO DUPLICATE STRUCTS:
+    The code has ONE Hyperparameters struct. MODIFY it, do not add another.
+
+    RULE 2 - BORROW CHECKER:
+    Copy values before mutating collections where needed; avoid holding references across mutations.
+
+    RULE 3 - TRAIT IMPORTS:
+    Import needed traits at EVOLVE-BLOCK-START if using rand or other crates.
+
+    RULE 4 - BRACE BALANCE:
+    Verify all `{` have matching `}` before output.
+
+    RULE 5 - VARIABLE SCOPE:
+    Every variable must be defined before first use within its scope.
+
+    HYPERPARAMETERS (optional):
+    If you use tunable parameters, define ONE struct in the EVOLVE-BLOCK, parse it, then use it.
+
+    RANDOM NUMBER GENERATION:
+    If needed: `let mut rng = SmallRng::from_seed(challenge.seed);`
+
+  num_top_programs: 3
+  num_diverse_programs: 4
+  include_artifacts: true
+  max_artifact_bytes: 20480
+  suggest_simplification_after_chars: 3000
+
+log_level: "INFO"
