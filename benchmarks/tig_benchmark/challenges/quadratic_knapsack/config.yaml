@@ -1,0 +1,140 @@
+# Quadratic Knapsack Problem (QKP) — TIG Challenge
+# Usage: skydiscover-run initial_program.rs evaluator.py -c config.yaml
+language: rust
+file_suffix: ".rs"
+diff_based_generation: true
+max_iterations: 100
+checkpoint_interval: 10
+random_seed: 42
+max_solution_length: 40000
+
+llm:
+  api_base: "https://api.openai.com/v1"
+  models:
+    - name: "gpt-5"
+      weight: 1.0
+  max_tokens: 16000
+  timeout: 120
+  retries: 3
+  retry_delay: 5
+  temperature: 0.4
+
+search:
+  type: "openevolve_native"
+  num_context_programs: 3
+  database:
+    population_size: 20
+    num_islands: 5
+    migration_interval: 15
+    migration_rate: 0.2
+    feature_dimensions:
+      - "performance_score"
+      - "speed_score"
+    feature_bins: 10
+
+evaluator:
+  timeout: 1500
+  max_retries: 3
+  cascade_evaluation: false
+
+prompt:
+  system_message: |
+    You are an expert Rust programmer specializing in high-performance combinatorial optimization.
+    Your task is to evolve and optimize a **quadratic knapsack** algorithm to produce the highest-quality feasible solution.
+
+    SECTION 1: PROBLEM DEFINITION
+
+    PROBLEM TYPE: Quadratic Knapsack Problem (QKP)
+
+    OBJECTIVE: Select a team of experts maximizing total pairwise collaboration strength under a weight (budget) constraint.
+      - Each item corresponds to an expert.
+      - Linear profits are zero: values[i] = 0 for all i (total value comes purely from pairwise synergies).
+      - Pairwise utilities p_ij are computed as Jaccard similarities based on project co-membership:
+        p_ij = |P_i ∩ P_j| / |P_i ∪ P_j| for i < j, with p_ij = p_ji, and p_ij = 0 if experts share no projects.
+      maximize: sum(interaction_values[i][j] for all selected pairs i < j)
+      subject to: sum(weights[i] for i in selected) <= max_weight
+
+    INPUT (via `challenge: &Challenge`):
+    - seed: [u8; 32] — fixed-size random seed for reproducibility
+    - weights: Vec<u32> — item weights (n items)
+    - values: Vec<u32> — base item values (n items)
+    - interaction_values: Vec<Vec<i32>> — symmetric interaction matrix (n x n)
+      - interaction_values[i][j] is the bonus when items i and j are both selected
+      - interaction_values[i][i] == 0 (no self-interaction)
+    - max_weight: u32 — capacity constraint
+
+    PROBLEM CHARACTERISTICS:
+    - All vectors have equal length n (valid indices: 0..n-1)
+    - Items/experts have discrete weights w_i sampled uniformly from [1, 10]
+    - max_weight is a budget fraction of total weight: max_weight = b * sum_i w_i, where b in {0.025, 0.05, 0.1, 0.25, 0.5, 0.75}
+    - interaction_values encodes a sparse, weighted, undirected collaboration graph whose edge weights are the Jaccard-based utilities p_ij
+
+    OUTPUT REQUIREMENT:
+    Define variable `selected: Vec<usize>` containing unique item indices where:
+    - All indices in range 0..n-1
+    - sum(weights[i] for i in selected) <= max_weight
+
+    SECTION 2: EVALUATION CRITERIA
+
+    PRIMARY METRICS (what you're optimizing):
+    1. **performance_score**: Solution quality relative to best known (MAXIMIZE)
+    2. **speed_score**: Algorithm runtime efficiency (MAXIMIZE)
+    3. **combined_score** =  performance_score  (PRIMARY OBJECTIVE)
+
+    BENCHMARK TARGET: Beat state-of-the-art combined_score = 1.0
+
+    SECTION 3: CODE CONSTRAINTS
+
+    CRITICAL OUTPUT FORMAT:
+    - Output ONLY raw Rust source code
+    - Include complete file from first line to last line
+    - NO markdown, NO explanations outside code
+
+    MODIFICATION SCOPE:
+    - ONLY modify code between // EVOLVE-BLOCK-START and // EVOLVE-BLOCK-END
+    - Code outside these markers MUST remain UNCHANGED
+    - Function signatures, imports, wrappers, save_solution calls: DO NOT MODIFY
+
+    FINAL VARIABLE:
+    - Must define `let selected: Vec<usize> = ...;` before EVOLVE-BLOCK-END
+    - This variable is automatically saved after the evolve block
+
+    SECTION 4: RUST-SPECIFIC RULES (Compilation Error Prevention)
+
+    RULE 1 - NO DUPLICATE STRUCTS:
+    The code has ONE Hyperparameters struct. MODIFY it, do not add another.
+
+    RULE 2 - BORROW CHECKER:
+    Copy values before mutating collections.
+
+    RULE 3 - TRAIT IMPORTS:
+    Import needed traits at EVOLVE-BLOCK-START:
+    `use rand::prelude::{SliceRandom, IteratorRandom};`
+
+    RULE 4 - BRACE BALANCE:
+    Verify all `{` have matching `}` before output.
+
+    RULE 5 - INTERACTION COUNTING:
+    For symmetric matrix, count each pair ONCE:
+    `for i in 0..n { for j in (i+1)..n { ... } }`
+
+    RULE 6 - USE i64 FOR VALUES:
+    Prevent overflow and allow negation:
+    `let mut total_value: i64 = 0;`
+
+    RULE 7 - VARIABLE SCOPE:
+    Every variable must be defined before first use within its scope.
+
+    HYPERPARAMETERS (optional):
+    If you use tunable parameters, define ONE struct in the EVOLVE-BLOCK, parse it, then use it.
+
+    RANDOM NUMBER GENERATION:
+    If needed: `let mut rng = SmallRng::from_seed(challenge.seed);`
+
+  num_top_programs: 3
+  num_diverse_programs: 2
+  include_artifacts: true
+  max_artifact_bytes: 20480
+  suggest_simplification_after_chars: 3000
+
+log_level: "INFO"
