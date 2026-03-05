@@ -7,7 +7,7 @@ minimizing total distance while respecting time windows and vehicle capacity.
 ## Setup
 
 ```bash
-cd benchmarks/tig_challenges
+cd benchmarks/tig_benchmark
 
 # Initialize the challenge (downloads challenge code into algo-runner)
 python tig.py init_challenge vehicle_routing --force
@@ -19,9 +19,8 @@ cd algo-runner && cargo build --release && cd ..
 ## Run
 
 ```bash
-# From the tig_challenges directory
+# From the tig_benchmark directory
 export OPENAI_API_KEY="your-key"
-export TIG_EVOLVE_ROOT="$(pwd)"
 
 skydiscover-run \
   challenges/vehicle_routing/initial_program.rs \

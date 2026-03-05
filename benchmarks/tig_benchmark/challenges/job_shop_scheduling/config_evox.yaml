@@ -15,19 +15,19 @@ random_seed: 42
 
 # LLM configuration
 llm:
-  models:
-    - name: "gpt-5"
-      weight: 1.0
-  api_base: "https://api.openai.com/v1"
+  # models:
+  #   - name: "gpt-5"
+  #     weight: 1.0
+  # api_base: "https://api.openai.com/v1"
   temperature: 0.7
   top_p: 0.95
   max_tokens: 32000
   timeout: 600
   # To use Gemini: comment out models + api_base above, uncomment below
-  # models:
-  #   - name: "gemini-3-pro-preview"
-  # api_base: "https://generativelanguage.googleapis.com/v1beta/openai/"
-  # api_key: ${GEMINI_API_KEY}
+  models:
+    - name: "gemini-3.1-pro-preview"
+  api_base: "https://generativelanguage.googleapis.com/v1beta/openai/"
+  api_key: ${GEMINI_API_KEY}
 
 # Search configuration
 search:
@@ -211,10 +211,10 @@ prompt:
 
 # Evaluator configuration
 evaluator:
-  timeout: 360
+  timeout: 3000
   max_retries: 3
   cascade_evaluation: true
-  cascade_thresholds: [0.3, 0.6]
+  cascade_thresholds: [0.0005, 0.025]
 
 # Generation settings
 diff_based_generation: true

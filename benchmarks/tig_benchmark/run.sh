@@ -1,10 +1,10 @@
 #!/bin/bash
 # Usage (from skydiscover repo root):
-#   bash benchmarks/tig_challenges/run.sh [challenge] [resume]
+#   bash benchmarks/tig_benchmark/run.sh [challenge] [resume]
 # Or from this directory:
 #   bash run.sh [challenge] [resume]
 # Examples:
-#   bash benchmarks/tig_challenges/run.sh knapsack
+#   bash benchmarks/tig_benchmark/run.sh knapsack
 #   bash run.sh job_scheduling latest
 #   bash run.sh job_scheduling /path/to/output/checkpoints/checkpoint_100
 # Resume: pass "latest" to use the newest checkpoint, or the full path to a checkpoint dir.
@@ -28,7 +28,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BENCHMARK_ROOT="${SCRIPT_DIR}"
 SKYDISCOVER_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-echo "=== SkyDiscover TIG Challenges ==="
+echo "=== SkyDiscover TIG Benchmark ==="
 echo "Challenge: ${CHALLENGE} (${CHALLENGE_SUBDIR})"
 echo "Benchmark root: ${BENCHMARK_ROOT}"
 echo "SkyDiscover root: ${SKYDISCOVER_ROOT}"
@@ -66,8 +66,6 @@ cd "${BENCHMARK_ROOT}"
 # --- Step 4: Run skydiscover ---
 echo ""
 echo ">>> Running skydiscover for ${CHALLENGE}..."
-
-export TIG_EVOLVE_ROOT="${BENCHMARK_ROOT}"
 
 OUTPUT_DIR="${BENCHMARK_ROOT}/challenges/${CHALLENGE_SUBDIR}/skydiscover_output"
 CHECKPOINT_ARGS=""

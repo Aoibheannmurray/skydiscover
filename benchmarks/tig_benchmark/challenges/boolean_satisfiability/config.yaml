@@ -28,14 +28,14 @@ search:
     migration_interval: 15
     migration_rate: 0.2
     feature_dimensions:
-      - "performance_score"
+      - "complexity"
       - "speed_score"
     feature_bins: 10
 
 evaluator:
   timeout: 1800
   max_retries: 3
-  cascade_evaluation: false
+  cascade_evaluation: true
 
 prompt:
   system_message: |
@@ -132,7 +132,7 @@ prompt:
     If needed: `let mut rng = SmallRng::from_seed(challenge.seed);`
 
   num_top_programs: 3
-  num_diverse_programs: 4
+  num_diverse_programs: 2
   include_artifacts: true
   max_artifact_bytes: 20480
   suggest_simplification_after_chars: 3000
