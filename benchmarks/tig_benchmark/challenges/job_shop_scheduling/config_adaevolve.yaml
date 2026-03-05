@@ -16,26 +16,26 @@
 #   and fill in the system_message with your problem description.
 
 # General settings
-max_iterations: 100
-checkpoint_interval: 10
+max_iterations: 3
+checkpoint_interval: 1
 log_level: "INFO"
 random_seed: 42
 
 # LLM configuration
 llm:
-  # models:
-  #   - name: "gpt-5"
-  #     weight: 1.0
-  # api_base: "https://api.openai.com/v1"
+  models:
+     - name: "gpt-5"
+       weight: 1.0
+  api_base: "https://api.openai.com/v1"
   temperature: 0.7
   top_p: 0.95
   max_tokens: 32000
   timeout: 600
-  # To use Gemini: comment out models + api_base above, uncomment below
-  models:
-    - name: "gemini-3.1-pro-preview"
-  api_base: "https://generativelanguage.googleapis.com/v1beta/openai/"
-  api_key: ${GEMINI_API_KEY}
+  # # To use Gemini: comment out models + api_base above, uncomment below
+  # models:
+  #   - name: "gemini-3.1-pro-preview"
+  # api_base: "https://generativelanguage.googleapis.com/v1beta/openai/"
+  # api_key: ${GEMINI_API_KEY}
 
 # Search configuration
 search:
@@ -88,6 +88,10 @@ search:
     # --- Error retry ---
     enable_error_retry: true
     max_error_retries: 2
+
+    # --- Prompt logging ---
+    save_prompts_as_txt: true
+    db_path: "./output/job_shop_db"
 
 # Prompt configuration
 prompt:
@@ -143,10 +147,12 @@ prompt:
     - No overlapping operations on same machine
     - Only eligible machines may be used
 
-    IMPORTANT:
-    - Do NOT return anything.
-    - Call save_solution(job_schedule).
-    - Only the LAST saved solution is evaluated.
+    TIME CONSTRAINTS & save_solution:
+    - Each seed runs for a fixed wall-clock time limit (60 seconds) and is then forcibly terminated.
+    - Call `save_solution(job_schedule)` periodically throughout execution — not just at the end.
+    - If the algorithm is terminated mid-run, the LAST saved solution is what gets evaluated.
+    - Never discard your best result: save whenever you find an improvement.
+    - Do NOT return anything — only save_solution counts.
     - Any invalid schedule results in zero score.
 
     ============================================================
@@ -194,7 +200,7 @@ prompt:
       - Earliest completion assignment
       - Critical path guided machine choice
 
-    Phase 2 — Iterative Improvement (use remaining time)
+    Phase 2 — Iterative Improvement (use remaining time, save on every improvement)
       Choose one or combine:
 
       - Iterative Local Search (ILS)
@@ -268,7 +274,7 @@ evaluator:
   timeout: 3000
   max_retries: 3
   cascade_evaluation: true
-  cascade_thresholds: [0.0005, 0.025]
+  cascade_thresholds: [0, 0]
 
 # Generation settings
 diff_based_generation: true

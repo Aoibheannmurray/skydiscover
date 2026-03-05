@@ -22,7 +22,7 @@ pub fn solve_challenge(
     // EVOLVE-BLOCK-START    
 
     
-    const DEFAULT_EFFORT: usize = 6;
+    const DEFAULT_EFFORT: usize = 3;
     const WORK_MIN_WEIGHT: f64 = 0.3;
     
     fn average_processing_time(operation: &HashMap<usize, u32>) -> f64 {
@@ -76,6 +76,13 @@ pub fn solve_challenge(
         makespan: u32,
     }
     
+    struct RestartResult {
+        makespan: u32,
+        rule: DispatchRule,
+        random_top_k: usize,
+        seed: u64,
+    }
+    
     fn better_candidate(candidate: &Candidate, best: &Candidate, eps: f64) -> bool {
         if candidate.priority > best.priority + eps {
             return true;
@@ -101,6 +108,10 @@ pub fn solve_challenge(
         false
     }
     
+    /// Event-driven greedy constructor:
+    /// - At each time, for each available machine, select a ready job using a dispatch rule
+    /// - Tie-break by earlier completion on that machine, then shorter proc time, then flexibility
+    /// - Does not require globally earliest completion across machines (improves feasibility/throughput)
     fn run_dispatch_rule(
         challenge: &Challenge,
         job_products: &[usize],
@@ -162,11 +173,8 @@ pub fn solve_challenge(
                             None => continue,
                         };
     
-                        let earliest_end = earliest_end_time(time, &machine_available_time, op_times);
+                        // Compute completion time on this specific machine
                         let machine_end = time.max(machine_available_time[machine]) + proc_time;
-                        if machine_end != earliest_end {
-                            continue;
-                        }
     
                         let flexibility = op_times.len();
                         let priority = match rule {
@@ -232,11 +240,8 @@ pub fn solve_challenge(
                             None => continue,
                         };
     
-                        let earliest_end = earliest_end_time(time, &machine_available_time, op_times);
+                        // Compute completion time on this specific machine
                         let machine_end = time.max(machine_available_time[machine]) + proc_time;
-                        if machine_end != earliest_end {
-                            continue;
-                        }
     
                         let flexibility = op_times.len();
                         let priority = match rule {
@@ -326,167 +331,65 @@ pub fn solve_challenge(
     }
     
     
-    #[derive(Clone)]
-    struct Machine {
-        intervals: Vec<(u32, u32)>,
-    }
-
-    impl Machine {
-        fn new() -> Self {
-            Self {
-                intervals: Vec::with_capacity(32),
-            }
-        }
-
-        fn insert(&mut self, ready_time: u32, proc_time: u32) -> u32 {
-            let mut start_time = ready_time;
-            for i in 0..self.intervals.len() {
-                let (s, e) = self.intervals[i];
-                if start_time + proc_time <= s {
-                    self.intervals.insert(i, (start_time, start_time + proc_time));
-                    return start_time;
-                }
-                if start_time < e {
-                    start_time = e;
-                }
-            }
-            self.intervals.push((start_time, start_time + proc_time));
-            start_time
-        }
-
-        fn clear(&mut self) {
-            self.intervals.clear();
-        }
-    }
-
-    fn evaluate(
-        os: &[usize],
-        ma: &[Vec<usize>],
-        challenge: &Challenge,
-        job_products: &[usize],
-        machines: &mut [Machine],
-        job_next_op: &mut [usize],
-        job_ready: &mut [u32],
-        schedule: &mut [Vec<(usize, u32)>],
-    ) -> u32 {
-        for m in machines.iter_mut() {
-            m.clear();
-        }
-        job_next_op.fill(0);
-        job_ready.fill(0);
-        for s in schedule.iter_mut() {
-            s.clear();
-        }
-
-        let mut makespan = 0;
-        for &job in os {
-            let op_idx = job_next_op[job];
-            let product = job_products[job];
-            let machine = ma[job][op_idx];
-            let proc_time = challenge.product_processing_times[product][op_idx][&machine];
-
-            let start_time = machines[machine].insert(job_ready[job], proc_time);
-            let end_time = start_time + proc_time;
-
-            job_ready[job] = end_time;
-            job_next_op[job] += 1;
-            schedule[job].push((machine, start_time));
-
-            if end_time > makespan {
-                makespan = end_time;
-            }
-        }
-        makespan
-    }
-
-    enum Move {
-        OsSwap(usize, usize),
-        MaChange(usize, usize, usize, usize),
-    }
-
-    fn apply_random_move(
-        os: &mut [usize],
-        ma: &mut [Vec<usize>],
-        eligible_machines: &[Vec<Vec<usize>>],
-        flexible_ops: &[(usize, usize)],
-        rng: &mut SmallRng,
-    ) -> Move {
-        let mut r = rng.gen_range(0..100);
-        if flexible_ops.is_empty() {
-            r = rng.gen_range(50..100);
-        }
-
-        if r < 50 {
-            let &(job, op_idx) = flexible_ops.choose(rng).unwrap();
-            let eligible = &eligible_machines[job][op_idx];
-            let old_m = ma[job][op_idx];
-            let mut new_m = eligible[rng.gen_range(0..eligible.len())];
-            while new_m == old_m {
-                new_m = eligible[rng.gen_range(0..eligible.len())];
-            }
-            ma[job][op_idx] = new_m;
-            Move::MaChange(job, op_idx, old_m, new_m)
-        } else if r < 80 {
-            if os.len() > 2 {
-                let mut attempts = 0;
-                let mut idx = rng.gen_range(0..os.len() - 1);
-                while attempts < 10 && os[idx] == os[idx + 1] {
-                    idx = rng.gen_range(0..os.len() - 1);
-                    attempts += 1;
-                }
-                os.swap(idx, idx + 1);
-                Move::OsSwap(idx, idx + 1)
-            } else if os.len() == 2 {
-                os.swap(0, 1);
-                Move::OsSwap(0, 1)
-            } else {
-                Move::OsSwap(0, 0)
-            }
-        } else {
-            if os.len() > 1 {
-                let mut attempts = 0;
-                let mut idx1 = rng.gen_range(0..os.len());
-                let mut idx2 = rng.gen_range(0..os.len());
-                while attempts < 10 && os[idx1] == os[idx2] {
-                    idx1 = rng.gen_range(0..os.len());
-                    idx2 = rng.gen_range(0..os.len());
-                    attempts += 1;
-                }
-                os.swap(idx1, idx2);
-                Move::OsSwap(idx1, idx2)
-            } else {
-                Move::OsSwap(0, 0)
-            }
-        }
-    }
-
-    fn undo_move(m: &Move, os: &mut [usize], ma: &mut [Vec<usize>]) {
-        match *m {
-            Move::OsSwap(i, j) => {
-                os.swap(i, j);
-            }
-            Move::MaChange(job, op_idx, old_m, _) => {
-                ma[job][op_idx] = old_m;
-            }
-        }
-    }
-
+    /// Driver that derives restart/top-k counts from a single effort knob and runs the solver.
+    /// Smaller effort favors speed; larger effort increases randomized restarts and intensification.
     pub fn solve_challenge_with_effort(
         challenge: &Challenge,
         save_solution: &dyn Fn(&Solution) -> Result<()>,
-        _effort: usize,
+        effort: usize,
     ) -> Result<()> {
-        use std::time::{Instant, Duration};
-        let start_time_sa = Instant::now();
-
+        let (random_restarts, top_k) = if effort == 0 {
+            (10usize, 0usize)
+        } else if effort == 1 {
+            (60usize, 2usize)
+        } else {
+            let random_restarts = 60usize.saturating_add(10usize.saturating_mul(effort));
+            let top_k = (2usize.saturating_mul(effort)).min(6);
+            (random_restarts, top_k)
+        };
+        let local_search_tries = 1usize.saturating_add(1usize.saturating_mul(effort));
+        solve_challenge_with_params(
+            challenge,
+            save_solution,
+            random_restarts,
+            top_k,
+            local_search_tries,
+        )
+    }
+    
+    /// Parameterized driver:
+    /// 1) Deterministic warm-start over several dispatch rules
+    /// 2) Randomized restarts with top-k selection
+    /// 3) Focused re-sampling around best restarts
+    /// Saves any improving solution immediately to be robust under time cuts.
+    fn solve_challenge_with_params(
+        challenge: &Challenge,
+        save_solution: &dyn Fn(&Solution) -> Result<()>,
+        random_restarts: usize,
+        top_k: usize,
+        local_search_tries: usize,
+    ) -> Result<()> {
+        let save_best = |best: &ScheduleResult| -> Result<()> {
+            save_solution(&Solution {
+                job_schedule: best.job_schedule.clone(),
+            })
+        };
         let num_jobs = challenge.num_jobs;
+    
         let mut job_products = Vec::with_capacity(num_jobs);
         for (product, count) in challenge.jobs_per_product.iter().enumerate() {
             for _ in 0..*count {
                 job_products.push(product);
             }
         }
-
+        if job_products.len() != num_jobs {
+            return Err(anyhow!(
+                "Job count mismatch. Expected {}, got {}",
+                num_jobs,
+                job_products.len()
+            ));
+        }
+    
         let mut product_work_times = Vec::with_capacity(challenge.product_processing_times.len());
         for product_ops in challenge.product_processing_times.iter() {
             let mut work_ops = Vec::with_capacity(product_ops.len());
@@ -498,7 +401,7 @@ pub fn solve_challenge(
             }
             product_work_times.push(work_ops);
         }
-
+    
         let mut job_ops_len = Vec::with_capacity(num_jobs);
         let mut job_total_work: Vec<f64> = Vec::with_capacity(num_jobs);
         for &product in job_products.iter() {
@@ -506,7 +409,7 @@ pub fn solve_challenge(
             job_ops_len.push(work_ops.len());
             job_total_work.push(work_ops.iter().sum());
         }
-
+    
         let rules = [
             DispatchRule::MostWorkRemaining,
             DispatchRule::MostOpsRemaining,
@@ -514,7 +417,7 @@ pub fn solve_challenge(
             DispatchRule::ShortestProcTime,
             DispatchRule::LongestProcTime,
         ];
-
+    
         let mut best_result: Option<ScheduleResult> = None;
         for rule in rules.iter().copied() {
             let result = run_dispatch_rule(
@@ -534,132 +437,83 @@ pub fn solve_challenge(
                 best_result = Some(result);
             }
         }
-
-        let mut rng = SmallRng::seed_from_u64(challenge.seed);
-        for _ in 0..30 {
-            let rule = rules[rng.gen_range(0..rules.len())];
-            let result = run_dispatch_rule(
-                challenge,
-                &job_products,
-                &product_work_times,
-                &job_ops_len,
-                &job_total_work,
-                rule,
-                Some(rng.gen_range(2..=4)),
-                Some(&mut rng),
-            )?;
-            if result.makespan < best_result.as_ref().unwrap().makespan {
-                best_result = Some(result);
-            }
-        }
-
-        let best_result = best_result.ok_or_else(|| anyhow!("No valid schedule produced"))?;
-        
-        save_solution(&Solution {
-            job_schedule: best_result.job_schedule.clone(),
-        })?;
-
-        let total_ops = job_ops_len.iter().sum::<usize>();
-        let mut ops = Vec::with_capacity(total_ops);
-        for job in 0..num_jobs {
-            for (op_idx, &(machine, start_time)) in best_result.job_schedule[job].iter().enumerate() {
-                ops.push((start_time, job, op_idx, machine));
-            }
-        }
-        ops.sort_unstable_by_key(|&(start_time, _, _, _)| start_time);
-
-        let mut os = Vec::with_capacity(total_ops);
-        let mut ma = vec![Vec::new(); num_jobs];
-        for job in 0..num_jobs {
-            ma[job] = vec![0; job_ops_len[job]];
-        }
-
-        for &(_, job, op_idx, machine) in &ops {
-            os.push(job);
-            ma[job][op_idx] = machine;
-        }
-
-        let mut eligible_machines = vec![Vec::new(); num_jobs];
-        let mut flexible_ops = Vec::new();
-        for job in 0..num_jobs {
-            let product = job_products[job];
-            let ops = &challenge.product_processing_times[product];
-            eligible_machines[job] = vec![Vec::new(); ops.len()];
-            for (op_idx, op) in ops.iter().enumerate() {
-                for &m in op.keys() {
-                    eligible_machines[job][op_idx].push(m);
+    
+        let mut best_result = best_result.ok_or_else(|| anyhow!("No valid schedule produced"))?;
+        save_best(&best_result)?;
+    
+        let mut top_restarts: Vec<RestartResult> = Vec::new();
+    
+        if random_restarts > 0 {
+            let mut rng = SmallRng::from_seed(challenge.seed);
+            for _ in 1..=random_restarts {
+                let seed = rng.r#gen::<u64>();
+                let rule = rules[rng.gen_range(0..rules.len())];
+                let random_top_k = rng.gen_range(2..=5);
+                let mut local_rng = SmallRng::seed_from_u64(seed);
+                let result = run_dispatch_rule(
+                    challenge,
+                    &job_products,
+                    &product_work_times,
+                    &job_ops_len,
+                    &job_total_work,
+                    rule,
+                    Some(random_top_k),
+                    Some(&mut local_rng),
+                )?;
+                let makespan = result.makespan;
+                let is_better = makespan < best_result.makespan;
+                if is_better {
+                    best_result = result;
+                    save_best(&best_result)?;
                 }
-                if eligible_machines[job][op_idx].len() > 1 {
-                    flexible_ops.push((job, op_idx));
-                }
-            }
-        }
-
-        let mut machines = vec![Machine::new(); challenge.num_machines];
-        let mut job_next_op = vec![0; num_jobs];
-        let mut job_ready = vec![0; num_jobs];
-        let mut schedule = vec![Vec::new(); num_jobs];
-
-        let mut current_makespan = best_result.makespan;
-        let mut best_makespan = current_makespan;
-        let mut best_schedule = best_result.job_schedule.clone();
-
-        let time_limit = Duration::from_millis(14000);
-        let t_start = (current_makespan as f64) * 0.03;
-        let t_end = 0.001;
-        
-        let mut iter = 0;
-        let mut last_save = Instant::now();
-
-        loop {
-            iter += 1;
-            if iter % 1000 == 0 {
-                if start_time_sa.elapsed() > time_limit {
-                    break;
-                }
-            }
-
-            let elapsed = start_time_sa.elapsed().as_secs_f64();
-            let duration = time_limit.as_secs_f64();
-            let fraction = (elapsed / duration).min(1.0);
-            let t = t_start * (t_end / t_start).powf(fraction);
-
-            let m = apply_random_move(&mut os, &mut ma, &eligible_machines, &flexible_ops, &mut rng);
-
-            let new_makespan = evaluate(
-                &os,
-                &ma,
-                challenge,
-                &job_products,
-                &mut machines,
-                &mut job_next_op,
-                &mut job_ready,
-                &mut schedule,
-            );
-
-            let delta = new_makespan as f64 - current_makespan as f64;
-            if delta <= 0.0 || rng.gen::<f64>() < (-delta / t).exp() {
-                current_makespan = new_makespan;
-                if current_makespan < best_makespan {
-                    best_makespan = current_makespan;
-                    best_schedule = schedule.clone();
-                    
-                    if last_save.elapsed() > Duration::from_millis(500) {
-                        let _ = save_solution(&Solution {
-                            job_schedule: best_schedule.clone(),
-                        });
-                        last_save = Instant::now();
+    
+                if top_k > 0 {
+                    top_restarts.push(RestartResult {
+                        makespan,
+                        rule,
+                        random_top_k,
+                        seed,
+                    });
+                    top_restarts.sort_by(|a, b| a.makespan.cmp(&b.makespan));
+                    if top_restarts.len() > top_k {
+                        top_restarts.pop();
                     }
                 }
-            } else {
-                undo_move(&m, &mut os, &mut ma);
             }
         }
-
+    
+        if !top_restarts.is_empty() {
+            for restart in top_restarts.iter() {
+                for attempt in 0..local_search_tries {
+                    let local_seed = restart.seed.wrapping_add(attempt as u64 + 1);
+                    let mut local_rng = SmallRng::seed_from_u64(local_seed);
+                    let local_k = match attempt % 3 {
+                        0 => restart.random_top_k,
+                        1 => restart.random_top_k.saturating_sub(1),
+                        _ => restart.random_top_k.saturating_add(1),
+                    }
+                    .max(2);
+                    let result = run_dispatch_rule(
+                        challenge,
+                        &job_products,
+                        &product_work_times,
+                        &job_ops_len,
+                        &job_total_work,
+                        restart.rule,
+                        Some(local_k),
+                        Some(&mut local_rng),
+                    )?;
+                    if result.makespan < best_result.makespan {
+                        best_result = result;
+                        save_best(&best_result)?;
+                    }
+                }
+            }
+        }
+    
         save_solution(&Solution {
-            job_schedule: best_schedule,
+            job_schedule: best_result.job_schedule,
         })?;
-
         Ok(())
     }
     let _ = solve_challenge_with_effort(challenge, save_solution, DEFAULT_EFFORT);

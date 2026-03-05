@@ -1,104 +1,30 @@
 import os
 import subprocess
-import math
+import tempfile
 import logging
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Tuple, Optional
 import sys
 
 _EXAMPLE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 sys.path.insert(0, _EXAMPLE_ROOT)
-from tig import build_algorithm, run_test
 from skydiscover.evaluation.evaluation_result import EvaluationResult
 
 logger = logging.getLogger("benchmarks.tig_benchmark.job_shop_scheduling.evaluator")
 
-NUM_SEEDS = 50
+NUM_SEEDS = 2
 TRACK_ID = "n=50,s=flow_shop"
 TIMEOUT = 60
-BUILD_TIMEOUT = 60
+BUILD_TIMEOUT = 100
 
-CASCADE_STAGE2_SEEDS = 5
+CASCADE_STAGE2_SEEDS = 2
 CASCADE_STAGE3_SEEDS = NUM_SEEDS
 
-PERFORMANCE_WEIGHT = 1.0
-SPEED_WEIGHT = 0.0
-
-BASELINE_BTB = 0.0
-TARGET_BTB = 0.05
-REFERENCE_TIME = 2.0
+FAILURE_SCORE = -1_000_000.0
 
 _stage_cache: Dict = {}
 
 
-def calculate_scores(
-    qualities: List[float],
-    times: List[float],
-    memories: List[float],
-    successful_runs: int,
-    total_runs: int
-) -> Dict[str, float]:
-    if not qualities:
-        return {
-            "avg_btb": 0.0,
-            "combined_score": 0.0,
-            "performance_score": 0.0,
-            "speed_score": 0.0,
-            "eval_time": 0.0,
-            "avg_time": 0.0,
-            "memory": 0.0,
-        }
-
-    avg_btb = sum(qualities) / len(qualities)
-    min_btb = min(qualities)
-    max_btb = max(qualities)
-    std_btb = (sum((q - avg_btb)**2 for q in qualities) / len(qualities)) ** 0.5
-
-    if avg_btb >= 0:
-        performance_score = 0.1 + 0.9 * min(1.0, avg_btb / TARGET_BTB)
-    else:
-        performance_score = max(0.0, 0.1 + avg_btb)
-
-    sample_confidence = (len(qualities) / NUM_SEEDS) ** 0.5
-    variance_penalty = min(0.1, std_btb * 0.5) * sample_confidence
-    performance_score = avg_btb
-
-    eval_time = sum(times)
-    avg_time = eval_time / len(times)
-
-    if avg_btb < 0:
-        speed_score = 0.0
-    elif avg_time > 0:
-        log_ratio = math.log10(REFERENCE_TIME / avg_time)
-        speed_score = 0.5 + 0.281 * log_ratio
-        speed_score = max(0.0, min(1.0, speed_score))
-    else:
-        speed_score = 1.0
-
-    success_rate = successful_runs / total_runs if total_runs > 0 else 0.0
-    success_penalty = (1.0 - success_rate) * 0.2
-
-    combined_score = (
-        PERFORMANCE_WEIGHT * performance_score +
-        SPEED_WEIGHT * speed_score
-    ) * (1.0 - success_penalty)
-
-    avg_memory = sum(memories) / len(memories)
-
-    return {
-        "avg_btb": float(avg_btb),
-        "min_btb": float(min_btb),
-        "max_btb": float(max_btb),
-        "std_btb": float(std_btb),
-        "combined_score": float(combined_score),
-        "performance_score": float(performance_score),
-        "speed_score": float(speed_score),
-        "eval_time": float(eval_time),
-        "avg_time": float(avg_time),
-        "memory": float(avg_memory),
-    }
-
-
-def build_algorithm_code(program_path: str, tig_evolve_dir: str) -> Tuple[bool, str, str, float]:
+def build_algorithm_code(program_path: str, tig_evolve_dir: str) -> Tuple[bool, str]:
     abs_program_path = os.path.abspath(program_path)
 
     with open(abs_program_path, "r") as src:
@@ -108,8 +34,6 @@ def build_algorithm_code(program_path: str, tig_evolve_dir: str) -> Tuple[bool, 
     with open(algo_path, "w") as f:
         f.write(content)
 
-    complexity = len(content) / 10000.0
-
     try:
         result = subprocess.run(
             ["cargo", "build", "--release"],
@@ -118,128 +42,134 @@ def build_algorithm_code(program_path: str, tig_evolve_dir: str) -> Tuple[bool, 
             text=True,
             timeout=BUILD_TIMEOUT,
         )
-        return (result.returncode == 0, result.stdout, result.stderr, complexity)
+        return (result.returncode == 0, result.stderr)
     except subprocess.TimeoutExpired:
-        return (False, "", f"Build timeout ({BUILD_TIMEOUT}s exceeded)", complexity)
+        return (False, f"Build timeout ({BUILD_TIMEOUT}s exceeded)")
     except Exception as e:
-        return (False, "", str(e), complexity)
+        return (False, str(e))
+
+
+def run_seed(seed: int, runner_dir: str) -> Tuple[Optional[float], Optional[float]]:
+    """Run a single seed and return (quality, time_seconds).
+
+    If the algorithm exceeds TIMEOUT but called save_solution before timing out,
+    the saved solution is evaluated and the full TIMEOUT is recorded as the elapsed time.
+    """
+    with tempfile.NamedTemporaryFile(suffix=".solution") as solution_file:
+        solve_cmd = [
+            "target/release/algo-runner",
+            "solve",
+            TRACK_ID,
+            str(seed),
+            solution_file.name,
+        ]
+
+        elapsed: Optional[float] = None
+
+        try:
+            result = subprocess.run(
+                solve_cmd,
+                capture_output=True,
+                text=True,
+                timeout=TIMEOUT,
+                cwd=runner_dir,
+            )
+            for line in result.stdout.strip().split("\n"):
+                if line.startswith("Time:"):
+                    elapsed = float(line.split(":")[1].strip())
+        except subprocess.TimeoutExpired:
+            # Process is killed by subprocess.run; check if save_solution was called.
+            elapsed = float(TIMEOUT)
+
+        # If no solution file was written, this seed produced nothing.
+        try:
+            if os.path.getsize(solution_file.name) == 0:
+                return None, None
+        except OSError:
+            return None, None
+
+        # Evaluate whatever solution was saved (partial or complete).
+        eval_cmd = [
+            "target/release/algo-runner",
+            "eval",
+            TRACK_ID,
+            str(seed),
+            solution_file.name,
+        ]
+        try:
+            eval_result = subprocess.run(
+                eval_cmd,
+                capture_output=True,
+                text=True,
+                timeout=TIMEOUT,
+                cwd=runner_dir,
+            )
+            if eval_result.returncode != 0:
+                return None, None
+            for line in eval_result.stdout.strip().split("\n"):
+                if line.startswith("Quality:"):
+                    quality = float(line.split(":")[1].strip()) / 1_000_000.0
+                    return quality, elapsed
+        except Exception as e:
+            logger.warning(f"Seed {seed} eval failed: {e}")
+            return None, None
+
+    return None, None
 
 
 def run_seeds_batch(
     num_seeds: int,
-    timeout: float,
     start_seed: int = 0,
-) -> Tuple[List[float], List[float], List[float], int]:
+) -> Tuple[List[float], List[float], int]:
+    runner_dir = os.path.join(os.getcwd(), "algo-runner")
     qualities = []
     times = []
-    memories = []
     successful_runs = 0
 
     for seed in range(start_seed, start_seed + num_seeds):
-        try:
-            quality, time_seconds, memory = run_test(TRACK_ID, seed, timeout=timeout)
-            if quality is not None and time_seconds is not None and memory is not None:
-                qualities.append(float(quality) / 1_000_000.0)
-                times.append(float(time_seconds))
-                memories.append(float(memory))
-                successful_runs += 1
-        except subprocess.TimeoutExpired:
-            logger.warning(f"Seed {seed} timed out")
-        except Exception as e:
-            logger.warning(f"Seed {seed} failed: {e}")
+        quality, elapsed = run_seed(seed, runner_dir)
+        if quality is not None and elapsed is not None:
+            qualities.append(quality)
+            times.append(elapsed)
+            successful_runs += 1
+        else:
+            logger.warning(f"Seed {seed} produced no solution")
 
-    return qualities, times, memories, successful_runs
+    return qualities, times, successful_runs
 
 
-def _make_error_result(error: str, stage: str, complexity: float = 0.0, **extra_artifacts) -> EvaluationResult:
+def _make_failure_result(compile_failure: bool, success_failure: bool, stderr: str = "") -> EvaluationResult:
     return EvaluationResult(
         metrics={
-            "score": 0.0,
-            "combined_score": 0.0,
-            "compile_success": 0.0 if stage == "compilation" else 1.0,
-            "avg_btb": 0.0,
-            "min_btb": 0.0,
-            "max_btb": 0.0,
-            "std_btb": 0.0,
-            "performance_score": 0.0,
-            "eval_time": 0.0,
-            "avg_time": 0.0,
-            "speed_score": 0.0,
-            "memory": 0.0,
-            "success_rate": 0.0,
-            "complexity": complexity,
+            "score": FAILURE_SCORE,
+            "time_pct": 0.0,
+            "compile_failure": 1.0 if compile_failure else 0.0,
+            "success_failure": 1.0 if success_failure else 0.0,
         },
-        artifacts={
-            "error": error,
-            "stage": stage,
-            **extra_artifacts,
-        },
+        artifacts={"stderr": stderr} if stderr else {},
     )
 
 
-def _make_result_from_accumulated() -> EvaluationResult:
-    qualities = _stage_cache["qualities"]
-    times = _stage_cache["times"]
-    memories = _stage_cache["memories"]
-    successful_runs = _stage_cache["successful_runs"]
-    total_runs = _stage_cache["total_runs"]
-    complexity = _stage_cache["complexity"]
-    build_stdout = _stage_cache["build_stdout"]
-
-    success_rate = successful_runs / total_runs if total_runs > 0 else 0.0
+def _make_result(qualities: List[float], times: List[float], successful_runs: int, total_runs: int) -> EvaluationResult:
+    has_success_failure = successful_runs < total_runs
 
     if not qualities:
-        return EvaluationResult(
-            metrics={
-                "score": 0.0,
-                "combined_score": 0.0,
-                "compile_success": 1.0,
-                "avg_btb": 0.0,
-                "min_btb": 0.0,
-                "max_btb": 0.0,
-                "std_btb": 0.0,
-                "performance_score": 0.0,
-                "eval_time": 0.0,
-                "avg_time": 0.0,
-                "speed_score": 0.0,
-                "memory": 0.0,
-                "success_rate": 0.0,
-                "complexity": complexity,
-            },
-            artifacts={
-                "error": "No successful evaluations",
-                "stage": "runtime",
-                "successful_runs": 0,
-                "total_runs": total_runs,
-                "build_output": build_stdout,
-            },
-        )
+        return _make_failure_result(compile_failure=False, success_failure=True)
 
-    scores = calculate_scores(qualities, times, memories, successful_runs, total_runs)
+    avg_btb = sum(qualities) / len(qualities)
+    time_pct = (sum(times) / len(times) / TIMEOUT) * 100.0
+
+    logger.info(
+        f"Evaluation complete: score={avg_btb:.6f}, "
+        f"time_pct={time_pct:.1f}%, success_failure={has_success_failure}"
+    )
 
     return EvaluationResult(
         metrics={
-            "score": float(scores["combined_score"]),
-            "combined_score": float(scores["combined_score"]),
-            "compile_success": 1.0,
-            "avg_btb": float(scores["avg_btb"]),
-            "min_btb": float(scores.get("min_btb", scores["avg_btb"])),
-            "max_btb": float(scores.get("max_btb", scores["avg_btb"])),
-            "std_btb": float(scores.get("std_btb", 0.0)),
-            "performance_score": float(scores["performance_score"]),
-            "eval_time": float(scores["eval_time"]),
-            "avg_time": float(scores["avg_time"]),
-            "speed_score": float(scores["speed_score"]),
-            "memory": float(scores["memory"]),
-            "success_rate": float(success_rate),
-            "complexity": float(complexity),
-        },
-        artifacts={
-            "btb_values": qualities,
-            "time_values": times,
-            "successful_runs": successful_runs,
-            "total_runs": total_runs,
-            "build_output": build_stdout,
+            "score": float(avg_btb),
+            "time_pct": float(time_pct),
+            "compile_failure": 0.0,
+            "success_failure": 1.0 if has_success_failure else 0.0,
         },
     )
 
@@ -249,32 +179,13 @@ def _run_additional_seeds(start_seed: int, count: int) -> None:
     original_dir = os.getcwd()
     os.chdir(tig_evolve_dir)
     try:
-        q, t, m, s = run_seeds_batch(count, TIMEOUT, start_seed=start_seed)
+        q, t, s = run_seeds_batch(count, start_seed=start_seed)
         _stage_cache["qualities"].extend(q)
         _stage_cache["times"].extend(t)
-        _stage_cache["memories"].extend(m)
         _stage_cache["successful_runs"] += s
         _stage_cache["total_runs"] += count
     finally:
         os.chdir(original_dir)
-
-
-def _log_result(result: EvaluationResult) -> None:
-    if "error" in result.artifacts:
-        logger.error(f"Evaluation error: {result.artifacts['error']}")
-        if "stderr" in result.artifacts:
-            stderr = result.artifacts['stderr']
-            if len(stderr) > 2000:
-                stderr = stderr[:1000] + "\n...[truncated]...\n" + stderr[-1000:]
-            logger.error(f"Stderr:\n{stderr}")
-    else:
-        logger.info(
-            f"Evaluation complete: combined={result.metrics['combined_score']:.4f}, "
-            f"perf={result.metrics['performance_score']:.4f}, "
-            f"speed={result.metrics['speed_score']:.4f}, "
-            f"avg_btb={result.metrics['avg_btb']:.6f}, "
-            f"std_btb={result.metrics.get('std_btb', 0.0):.6f}"
-        )
 
 
 def evaluate_stage1(program_path: str) -> EvaluationResult:
@@ -285,83 +196,69 @@ def evaluate_stage1(program_path: str) -> EvaluationResult:
     os.chdir(tig_evolve_dir)
 
     try:
-        build_success, build_stdout, build_stderr, complexity = build_algorithm_code(
-            program_path, tig_evolve_dir
-        )
+        build_success, build_stderr = build_algorithm_code(program_path, tig_evolve_dir)
 
         _stage_cache.update({
             "tig_evolve_dir": tig_evolve_dir,
-            "build_stdout": build_stdout,
-            "complexity": complexity,
             "qualities": [],
             "times": [],
-            "memories": [],
             "successful_runs": 0,
             "total_runs": 0,
         })
 
         if not build_success:
             logger.info("Stage 1 (compile): FAILED")
-            return _make_error_result(
-                "Compilation failed", "compilation", complexity,
-                stderr=build_stderr, stdout=build_stdout,
-            )
+            return _make_failure_result(compile_failure=True, success_failure=False, stderr=build_stderr)
     finally:
         os.chdir(original_dir)
 
     logger.info("Stage 1 (compile): SUCCESS")
+    # combined_score used by the framework's _passes_threshold gate
     return EvaluationResult(
         metrics={
+            "score": 0.001,
             "combined_score": 0.001,
-            "compile_success": 1.0,
-            "performance_score": 0.0,
-            "speed_score": 0.0,
-            "avg_btb": 0.0,
-            "min_btb": 0.0,
-            "max_btb": 0.0,
-            "std_btb": 0.0,
-            "eval_time": 0.0,
-            "avg_time": 0.0,
-            "memory": 0.0,
-            "success_rate": 0.0,
-            "complexity": complexity,
-        },
-        artifacts={
-            "stage": "compilation",
-            "build_output": build_stdout,
+            "time_pct": 0.0,
+            "compile_failure": 0.0,
+            "success_failure": 0.0,
         },
     )
 
 
 def evaluate_stage2(program_path: str) -> EvaluationResult:
+    """Run quick seeds to check for valid solutions, then run all remaining seeds.
+
+    Returns -1,000,000 immediately if any quick seed fails to produce a solution.
+    Otherwise continues to run all seeds and returns the final score.
+    """
     if not _stage_cache:
         return evaluate(program_path)
 
+    # Quick check: run a small batch and verify all produce valid solutions.
     _run_additional_seeds(0, CASCADE_STAGE2_SEEDS)
+    quick_successful = _stage_cache["successful_runs"]
+    quick_total = _stage_cache["total_runs"]
 
-    logger.info(f"Stage 2 (quick seeds) complete: {_stage_cache['total_runs']} seeds, "
-                f"avg_btb={sum(_stage_cache['qualities']) / max(len(_stage_cache['qualities']), 1):.6f}")
+    if quick_successful < quick_total:
+        logger.info(f"Stage 2 (quick check): {quick_successful}/{quick_total} seeds valid — stopping")
+        return _make_failure_result(compile_failure=False, success_failure=True)
 
-    result = _make_result_from_accumulated()
-    _log_result(result)
-    return result
+    logger.info(f"Stage 2 (quick check): {quick_successful}/{quick_total} seeds valid — proceeding to full run")
 
-
-def evaluate_stage3(program_path: str) -> EvaluationResult:
-    if not _stage_cache:
-        return evaluate(program_path)
-
+    # All quick seeds passed — run remaining seeds for the full score.
     already_run = _stage_cache["total_runs"]
     seeds_to_run = CASCADE_STAGE3_SEEDS - already_run
     if seeds_to_run > 0:
         _run_additional_seeds(already_run, seeds_to_run)
 
-    logger.info(f"Stage 3 (full) complete: {_stage_cache['total_runs']} total seeds, "
-                f"avg_btb={sum(_stage_cache['qualities']) / max(len(_stage_cache['qualities']), 1):.6f}")
+    logger.info(f"Stage 2 (full run): {_stage_cache['total_runs']} total seeds complete")
 
-    result = _make_result_from_accumulated()
-    _log_result(result)
-    return result
+    return _make_result(
+        _stage_cache["qualities"],
+        _stage_cache["times"],
+        _stage_cache["successful_runs"],
+        _stage_cache["total_runs"],
+    )
 
 
 def evaluate(program_path: str) -> EvaluationResult:
@@ -370,81 +267,18 @@ def evaluate(program_path: str) -> EvaluationResult:
     os.chdir(tig_evolve_dir)
 
     try:
-        build_success, build_stdout, build_stderr, complexity = build_algorithm_code(
-            program_path, tig_evolve_dir
-        )
+        build_success, build_stderr = build_algorithm_code(program_path, tig_evolve_dir)
 
         if not build_success:
-            return _make_error_result(
-                "Compilation failed", "compilation", complexity,
-                stderr=build_stderr, stdout=build_stdout,
-            )
+            return _make_failure_result(compile_failure=True, success_failure=False, stderr=build_stderr)
 
-        qualities, times, memories, successful_runs = run_seeds_batch(NUM_SEEDS, TIMEOUT)
-        total_runs = NUM_SEEDS
-        success_rate = successful_runs / total_runs if total_runs > 0 else 0.0
+        qualities, times, successful_runs = run_seeds_batch(NUM_SEEDS)
 
-        if not qualities:
-            return EvaluationResult(
-                metrics={
-                    "score": 0.0,
-                    "combined_score": 0.0,
-                    "compile_success": 1.0,
-                    "avg_btb": 0.0,
-                    "min_btb": 0.0,
-                    "max_btb": 0.0,
-                    "std_btb": 0.0,
-                    "performance_score": 0.0,
-                    "eval_time": 0.0,
-                    "avg_time": 0.0,
-                    "speed_score": 0.0,
-                    "memory": 0.0,
-                    "success_rate": 0.0,
-                    "complexity": complexity,
-                },
-                artifacts={
-                    "error": "No successful evaluations",
-                    "stage": "runtime",
-                    "successful_runs": 0,
-                    "total_runs": total_runs,
-                    "build_output": build_stdout,
-                },
-            )
-
-        scores = calculate_scores(qualities, times, memories, successful_runs, total_runs)
-
-        result = EvaluationResult(
-            metrics={
-                "score": float(scores["combined_score"]),
-                "combined_score": float(scores["combined_score"]),
-                "compile_success": 1.0,
-                "avg_btb": float(scores["avg_btb"]),
-                "min_btb": float(scores.get("min_btb", scores["avg_btb"])),
-                "max_btb": float(scores.get("max_btb", scores["avg_btb"])),
-                "std_btb": float(scores.get("std_btb", 0.0)),
-                "performance_score": float(scores["performance_score"]),
-                "eval_time": float(scores["eval_time"]),
-                "avg_time": float(scores["avg_time"]),
-                "speed_score": float(scores["speed_score"]),
-                "memory": float(scores["memory"]),
-                "success_rate": float(success_rate),
-                "complexity": float(complexity),
-            },
-            artifacts={
-                "btb_values": qualities,
-                "time_values": times,
-                "successful_runs": successful_runs,
-                "total_runs": total_runs,
-                "build_output": build_stdout,
-            },
-        )
-
-        _log_result(result)
-        return result
+        return _make_result(qualities, times, successful_runs, NUM_SEEDS)
 
     except Exception as e:
         logger.exception(f"Unexpected error during evaluation: {e}")
-        return _make_error_result(str(e), "evaluation")
+        return _make_failure_result(compile_failure=True, success_failure=False, stderr=str(e))
     finally:
         os.chdir(original_dir)
 
@@ -458,27 +292,13 @@ if __name__ == "__main__":
         print("\n" + "="*60)
         print("EVALUATION RESULTS")
         print("="*60)
-        print(f"Combined Score:    {result.metrics['combined_score']:.6f}")
-        print(f"Performance Score: {result.metrics['performance_score']:.6f}")
-        print(f"Speed Score:       {result.metrics['speed_score']:.6f}")
-        print("-"*60)
-        print(f"Avg BTB:           {result.metrics['avg_btb']:.6f}")
-        print(f"Min BTB:           {result.metrics.get('min_btb', 'N/A')}")
-        print(f"Max BTB:           {result.metrics.get('max_btb', 'N/A')}")
-        print(f"Std BTB:           {result.metrics.get('std_btb', 'N/A')}")
-        print("-"*60)
-        print(f"Eval Time:         {result.metrics['eval_time']:.2f}s")
-        print(f"Avg Time:          {result.metrics['avg_time']:.2f}s")
-        print(f"Memory:            {result.metrics['memory']:.0f}")
-        print("-"*60)
-        print(f"Success Rate:      {result.metrics['success_rate']:.2%}")
-        print(f"Compile Success:   {result.metrics['compile_success']}")
-        print(f"Complexity:        {result.metrics['complexity']:.2f}")
+        print(f"Score (avg BTB):   {result.metrics['score']:.6f}")
+        print(f"Time Used:         {result.metrics['time_pct']:.1f}%")
+        print(f"Compile Failure:   {bool(result.metrics['compile_failure'])}")
+        print(f"Success Failure:   {bool(result.metrics['success_failure'])}")
         print("="*60)
 
-        if "error" in result.artifacts:
-            print(f"\nError: {result.artifacts['error']}")
-            if "stderr" in result.artifacts:
-                print(f"Stderr: {result.artifacts['stderr'][:500]}...")
+        if "stderr" in result.artifacts:
+            print(f"\nStderr: {result.artifacts['stderr'][:500]}...")
     else:
         print("Usage: python evaluator.py <path_to_algorithm.rs>")

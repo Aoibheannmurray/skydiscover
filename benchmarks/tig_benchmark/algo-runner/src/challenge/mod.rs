@@ -380,13 +380,13 @@ impl Challenge {
             let makespan = self.evaluate_makespan(solution)?;
             let greedy_solution = self.compute_greedy_baseline()?;
             let greedy_makespan = self.evaluate_makespan(&greedy_solution)?;
-            // if makespan > greedy_makespan {
-            //     return Err(anyhow!(
-            //         "Makespan {} must be better than greedy baseline makespan {}",
-            //         makespan,
-            //         greedy_makespan
-            //     ));
-            // }
+            if makespan > greedy_makespan {
+                return Err(anyhow!(
+                    "Makespan {} must be better than greedy baseline makespan {}",
+                    makespan,
+                    greedy_makespan
+                ));
+            }
             let sota_solution = self.compute_sota_baseline()?;
             let sota_makespan = self.evaluate_makespan(&sota_solution)?;
             let quality = (sota_makespan as f64 - makespan as f64) / sota_makespan as f64;
