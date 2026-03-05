@@ -7,7 +7,7 @@ Linear values are zero; all profit comes from pairwise synergies.
 ## Setup
 
 ```bash
-cd benchmarks/tig_challenges
+cd benchmarks/tig_benchmark
 
 # Initialize the challenge (downloads challenge code into algo-runner)
 python tig.py init_challenge knapsack --force
@@ -19,9 +19,8 @@ cd algo-runner && cargo build --release && cd ..
 ## Run
 
 ```bash
-# From the tig_challenges directory
+# From the tig_benchmark directory
 export OPENAI_API_KEY="your-key"
-export TIG_EVOLVE_ROOT="$(pwd)"
 
 skydiscover-run \
   challenges/quadratic_knapsack/initial_program.rs \

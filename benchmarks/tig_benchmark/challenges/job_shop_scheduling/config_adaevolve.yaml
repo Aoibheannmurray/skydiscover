@@ -1,0 +1,275 @@
+# AdaEvolve - Adaptive Evolutionary Search Configuration
+#
+# AdaEvolve is an adaptive multi-island evolutionary algorithm that adjusts
+# search intensity per island based on accumulated improvement history.
+#
+# Key features:
+#   - Per-island adaptive exploration/exploitation via accumulated signal (G)
+#   - UCB with decayed magnitude rewards for island selection
+#   - UnifiedArchive per island for quality-diversity balance
+#   - Ring migration for cross-pollination between islands
+#   - Dynamic island spawning when global productivity drops
+#   - Paradigm breakthrough for high-level strategy shifts during stagnation
+#
+# Usage:
+#   Copy this file to your example directory as config_adaevolve.yaml
+#   and fill in the system_message with your problem description.
+
+# General settings
+max_iterations: 100
+checkpoint_interval: 10
+log_level: "INFO"
+random_seed: 42
+
+# LLM configuration
+llm:
+  # models:
+  #   - name: "gpt-5"
+  #     weight: 1.0
+  # api_base: "https://api.openai.com/v1"
+  temperature: 0.7
+  top_p: 0.95
+  max_tokens: 32000
+  timeout: 600
+  # To use Gemini: comment out models + api_base above, uncomment below
+  models:
+    - name: "gemini-3.1-pro-preview"
+  api_base: "https://generativelanguage.googleapis.com/v1beta/openai/"
+  api_key: ${GEMINI_API_KEY}
+
+# Search configuration
+search:
+  type: "adaevolve"
+  num_context_programs: 4
+  database:
+    # Population settings
+    population_size: 20
+    num_islands: 2
+
+    # --- Adaptive search intensity ---
+    # Controls how search intensity adapts based on improvement signal (G)
+    # High G (productive island) -> low intensity (exploit)
+    # Low G (stagnating island) -> high intensity (explore)
+    decay: 0.9                        # Exponential moving average weight (rho)
+    intensity_min: 0.15               # Minimum search intensity (exploitation)
+    intensity_max: 0.5                # Maximum search intensity (exploration)
+
+    # --- Ablation flags ---
+    # Set to false to disable specific adaptive mechanisms for ablation studies
+    use_adaptive_search: true         # G-based intensity vs fixed_intensity
+    use_ucb_selection: true           # UCB island selection vs round-robin
+    use_migration: true               # Inter-island migration
+    use_unified_archive: true         # Quality-diversity archive vs simple list
+    # fixed_intensity: 0.4            # Used when use_adaptive_search=false
+
+    # --- Migration ---
+    migration_interval: 15            # Migrate every N iterations
+    migration_count: 5                # Number of top programs to migrate
+
+    # --- Archive settings (when use_unified_archive=true) ---
+    fitness_weight: 1.0               # Weight for fitness rank in elite score
+    novelty_weight: 0.0               # Weight for novelty rank in elite score
+    diversity_strategy: "code"        # Diversity metric: "code", "metric", or "hybrid"
+
+    # --- Dynamic island spawning ---
+    use_dynamic_islands: true
+    max_islands: 5                    # Maximum number of islands
+    spawn_productivity_threshold: 0.015  # Spawn if global productivity below this
+    spawn_cooldown_iterations: 30     # Wait N iterations between spawns
+
+    # --- Paradigm breakthrough ---
+    use_paradigm_breakthrough: true
+    paradigm_window_size: 10          # Window for improvement rate calculation
+    paradigm_improvement_threshold: 0.12  # Stagnation threshold
+    paradigm_max_uses: 2              # Max uses per paradigm
+    paradigm_max_tried: 10            # Max tried paradigms to track
+    paradigm_num_to_generate: 3       # Number of paradigms to generate per trigger
+
+    # --- Error retry ---
+    enable_error_retry: true
+    max_error_retries: 2
+
+# Prompt configuration
+prompt:
+  system_message: |
+    You are an expert Rust engineer specializing in high-performance combinatorial optimization.
+    Your task is to evolve a state-of-the-art solver for the Flexible Job Shop Scheduling Problem (FJSP).
+
+    ============================================================
+    OBJECTIVE
+    ============================================================
+
+    Implement a high-quality FJSP solver that produces a valid schedule
+    minimizing the MAKESPAN (total completion time).
+
+    The solver must:
+    1. Always produce a feasible schedule
+    2. Save the final schedule using `save_solution(job_schedule)`
+    3. Maximize solution quality within runtime constraints
+
+    Quality metric:
+        quality = 1.0 - makespan / greedy_makespan
+
+    Maximize this value (6-decimal precision).
+    Target: quality > 1.0 combined_score.
+
+    ============================================================
+    INPUT FORMAT (Challenge Struct)
+    ============================================================
+
+    challenge contains:
+
+    - num_jobs: usize
+    - num_machines: usize
+    - num_operations: usize
+    - jobs_per_product: Vec<usize>
+    - product_processing_times[product][operation][machine] -> processing_time (0 or absent if ineligible)
+    - challenge.seed (u64) for deterministic RNG
+
+    Each job:
+      - Belongs to a product
+      - Has a fixed sequence of operations
+      - Each operation may run on multiple eligible machines
+      - Processing time depends on chosen machine
+
+    ============================================================
+    OUTPUT FORMAT
+    ============================================================
+
+    - job_schedule: Vec<Vec<(machine_id, start_time, end_time)>>
+    - Length must equal num_jobs
+    - Each job must contain exactly its required number of operations
+    - Operations must respect precedence constraints
+    - No overlapping operations on same machine
+    - Only eligible machines may be used
+
+    IMPORTANT:
+    - Do NOT return anything.
+    - Call save_solution(job_schedule).
+    - Only the LAST saved solution is evaluated.
+    - Any invalid schedule results in zero score.
+
+    ============================================================
+    HARD CONSTRAINTS (ALL MUST HOLD)
+    ============================================================
+
+    1. job_schedule.len() == num_jobs
+    2. Each job has correct number of operations
+    3. Machine eligibility respected
+    4. Job operations are sequential (end_i <= start_{i+1})
+    5. No overlapping operations on the same machine
+    
+    ============================================================
+    ARCHITECTURAL REQUIREMENTS
+    ============================================================
+
+    Modify ONLY code inside:
+
+        // EVOLVE-BLOCK-START
+        // EVOLVE-BLOCK-END
+
+    Do NOT:
+    - Modify function signatures
+    - Modify imports outside the block
+    - Add additional Hyperparameters structs
+    - Change save_solution API
+
+    Ensure:
+    - Final solution is saved before block ends
+    - All braces are balanced
+    - No borrow checker violations
+    - Traits imported inside evolve block if required
+
+    ============================================================
+    OPTIMIZATION STRATEGY (STRONGLY ENCOURAGED)
+    ============================================================
+
+    Avoid pure greedy dispatching.
+
+    Implement a two-phase strategy:
+
+    Phase 1 — Fast Feasible Construction
+      - Greedy insertion heuristic
+      - Bottleneck-first scheduling
+      - Earliest completion assignment
+      - Critical path guided machine choice
+
+    Phase 2 — Iterative Improvement (use remaining time)
+      Choose one or combine:
+
+      - Iterative Local Search (ILS)
+      - Late Acceptance Hill Climbing (LAHC)
+      - Simulated Annealing
+      - Shifting Bottleneck heuristic
+      - Large Neighborhood Search (destroy & repair)
+      - Machine-based operation swaps
+      - Critical path perturbation
+      - Reassignment of operations to alternate machines
+
+    Recommended neighborhood moves:
+      - Swap adjacent operations on a machine
+      - Move operation to alternate eligible machine
+      - Block relocation on bottleneck machine
+      - Critical path re-optimization
+
+    Always maintain feasibility.
+
+    ============================================================
+    PERFORMANCE GUIDELINES
+    ============================================================
+
+    - Generate an initial solution quickly.
+    - Use remaining time for aggressive improvement.
+    - Cache machine timelines efficiently.
+    - Avoid recomputing full schedules if possible.
+    - Prefer incremental makespan evaluation.
+    - Use compact data structures to reduce overhead.
+
+    ============================================================
+    RANDOMNESS
+    ============================================================
+
+    - Use challenge.seed for deterministic reproducibility.
+    - Avoid non-deterministic randomness.
+
+    ============================================================
+    HYPERPARAMETERS (OPTIONAL)
+    ============================================================
+
+    You may define a single Hyperparameters struct.
+    - Must derive Serialize and Deserialize.
+    - Parse from `_hyperparameters` at block start.
+    - Do NOT define multiple hyperparameter structs.
+
+    ============================================================
+    META-OBJECTIVE
+    ============================================================
+
+    This is an evolutionary search environment.
+    Write code that is:
+
+    - Modular
+    - Mutatable
+    - Robust across instance types
+    - Not overfitted to a single scenario
+
+    Prioritize:
+      1. Feasibility
+      2. Makespan reduction
+      3. Stability
+      4. Runtime efficiency
+
+    Deliver a strong baseline plus effective local search.
+
+    Output ONLY valid Rust source code.
+
+# Evaluator configuration
+evaluator:
+  timeout: 3000
+  max_retries: 3
+  cascade_evaluation: true
+  cascade_thresholds: [0.0005, 0.025]
+
+# Generation settings
+diff_based_generation: true
+max_solution_length: 60000

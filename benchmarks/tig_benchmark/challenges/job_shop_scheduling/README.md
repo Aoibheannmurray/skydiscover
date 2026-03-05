@@ -7,7 +7,7 @@ machines. The objective is to minimize makespan.
 ## Setup
 
 ```bash
-cd benchmarks/tig_challenges
+cd benchmarks/tig_benchmark
 
 # Initialize the challenge (downloads challenge code into algo-runner)
 python tig.py init_challenge job_scheduling --force
@@ -19,9 +19,8 @@ cd algo-runner && cargo build --release && cd ..
 ## Run
 
 ```bash
-# From the tig_challenges directory
+# From the tig_benchmark directory
 export OPENAI_API_KEY="your-key"
-export TIG_EVOLVE_ROOT="$(pwd)"
 
 skydiscover-run \
   challenges/job_shop_scheduling/initial_program.rs \

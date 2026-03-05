@@ -5,14 +5,12 @@ import logging
 from typing import List, Dict
 import sys
 
-_EXAMPLE_ROOT = os.environ.get("TIG_EVOLVE_ROOT")
-if _EXAMPLE_ROOT is None:
-    _EXAMPLE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+_EXAMPLE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 sys.path.insert(0, _EXAMPLE_ROOT)
 from tig import build_algorithm, run_test
 from skydiscover.evaluation.evaluation_result import EvaluationResult
 
-logger = logging.getLogger("benchmarks.tig_challenges.quadratic_knapsack.evaluator")
+logger = logging.getLogger("benchmarks.tig_benchmark.quadratic_knapsack.evaluator")
 
 NUM_SEEDS = 50
 TRACK_ID = "n_items=1000,budget=25"
