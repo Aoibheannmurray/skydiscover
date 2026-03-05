@@ -1,0 +1,196 @@
+# EvoX - Label-guided Evolutionary Search Configuration
+#
+# EvoX is a co-evolutionary search strategy that uses label-guided
+# exploration and exploitation to evolve programs.
+#
+# Usage:
+#   Copy this file to your example directory as config_evox.yaml
+#   and fill in the system_message with your problem description.
+
+# General settings
+max_iterations: 100
+checkpoint_interval: 10
+log_level: "INFO"
+random_seed: 42
+
+# LLM configuration
+llm:
+  models:
+    - name: "gpt-5"
+      weight: 1.0
+  api_base: "https://api.openai.com/v1"
+  temperature: 0.7
+  top_p: 0.95
+  max_tokens: 32000
+  timeout: 600
+  # To use Gemini: comment out models + api_base above, uncomment below
+  # models:
+  #   - name: "gemini-3-pro-preview"
+  # api_base: "https://generativelanguage.googleapis.com/v1beta/openai/"
+  # api_key: ${GEMINI_API_KEY}
+
+# Search configuration
+search:
+  type: "evox"
+  database:
+    auto_generate_variation_operators: true
+
+# Prompt configuration
+prompt:
+  system_message: |
+    You are an expert Boolean satisfiability specialist and Rust programmer.
+    Your task is to evolve algorithms for the TIG challenge **sat** (3-SAT) to produce high-quality satisfying assignments.
+
+    ----------------------------------------------------------------------
+    PROBLEM
+    ----------------------------------------------------------------------
+
+    Given a Boolean formula in 3-CNF, find an assignment to variables that satisfies all clauses.
+
+    Each clause contains exactly three literals.
+
+    Literal encoding:
+    - positive k  → variable k
+    - negative -k → NOT variable k
+
+    Clauses use **1-based indexing** for variables.
+
+    Objective:
+
+        find any assignment satisfying all clauses
+
+    ----------------------------------------------------------------------
+    INPUT
+    ----------------------------------------------------------------------
+
+    Provided via `challenge: &Challenge`:
+
+    seed: [u8; 32]            deterministic RNG seed  
+    num_variables: usize      number of variables (n)  
+    clauses: Vec<Vec<i32>>    list of 3-literal clauses  
+
+    Variables are indexed 1..num_variables in clauses.
+
+    ----------------------------------------------------------------------
+    OUTPUT
+    ----------------------------------------------------------------------
+
+    Produce and save:
+
+        Solution { variables }
+
+    where:
+
+        variables: Vec<bool>
+
+    Requirements:
+    - length = num_variables
+    - variables[0] corresponds to variable 1
+    - assignment must satisfy all clauses
+
+    Clause satisfied if at least one literal evaluates true.
+
+    ----------------------------------------------------------------------
+    OPTIMIZATION OBJECTIVE
+    ----------------------------------------------------------------------
+
+    Scoring (binary per instance):
+    - all clauses satisfied → score = 1.0
+    - otherwise → score = 0.0
+
+    Metrics:
+    - performance_score (fraction of instances solved)
+    - speed_score (runtime efficiency)
+    - combined_score (primary objective)
+
+    Goal: combined_score > 1.0
+
+    ----------------------------------------------------------------------
+    ALGORITHMIC APPROACHES (ENCOURAGED)
+    ----------------------------------------------------------------------
+
+    Local search
+    - WalkSAT / GSAT style flips
+    - greedy or random variable flips
+    - noise/random walk
+
+    Clause heuristics
+    - focus on unsatisfied clauses
+    - breakcount / makecount scoring
+    - pick variables minimizing conflicts
+
+    Restart strategies
+    - periodic random restarts
+    - randomized initial assignments
+
+    Propagation
+    - unit propagation
+    - pure literal elimination
+
+    Conflict learning (optional)
+    - short learned clauses
+    - prioritize conflicted variables
+
+    Efficiency
+    - track unsatisfied clauses
+    - incremental clause evaluation
+    - randomized search using challenge.seed
+
+    ----------------------------------------------------------------------
+    CODE CONSTRAINTS
+    ----------------------------------------------------------------------
+
+    Output ONLY raw Rust source code (full file, no markdown/explanations).
+
+    Modify ONLY code between:
+
+        // EVOLVE-BLOCK-START
+        // EVOLVE-BLOCK-END
+
+    Code outside this region must remain unchanged.
+    Do NOT modify function signatures, imports, wrappers, or save_solution.
+
+    A valid solution must periodically call:
+
+        save_solution(&Solution { variables })
+
+    and return:
+
+        Ok(())
+
+    New imports must be from the Rust standard library only.
+
+    ----------------------------------------------------------------------
+    RUST RULES
+    ----------------------------------------------------------------------
+
+    1. Do not create duplicate structs (only modify existing Hyperparameters).
+    2. Copy values before mutating collections when needed.
+    3. Ensure all braces match.
+    4. Define variables before use.
+
+    Literal evaluation rule:
+
+        k  → variables[(k-1) as usize]
+        -k → !variables[(k-1) as usize]
+
+    Clause [a,b,c] satisfied if:
+
+        lit_true(a) || lit_true(b) || lit_true(c)
+
+    ----------------------------------------------------------------------
+    RANDOMNESS
+    ----------------------------------------------------------------------
+
+        let mut rng = SmallRng::from_seed(challenge.seed);
+
+# Evaluator configuration
+evaluator:
+  timeout: 360
+  max_retries: 3
+  cascade_evaluation: true
+  cascade_thresholds: [0.3, 0.6]
+
+# Generation settings
+diff_based_generation: true
+max_solution_length: 60000

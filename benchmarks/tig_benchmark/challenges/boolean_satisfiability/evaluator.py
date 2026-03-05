@@ -240,17 +240,17 @@ def _evaluate(program_path):
         )
 
 
-def evaluate(program_path):
-    result = _evaluate(program_path)
+# def evaluate(program_path):
+#     result = _evaluate(program_path)
 
-    if "error" in result.artifacts:
-        logger.error("Error evaluating program: %s", result.artifacts['error'])
-        if "stderr" in result.artifacts:
-            logger.error("Stderr: %s", result.artifacts['stderr'])
-        if "stdout" in result.artifacts:
-            logger.error("Stdout: %s", result.artifacts['stdout'])
+#     if "error" in result.artifacts:
+#         logger.error("Error evaluating program: %s", result.artifacts['error'])
+#         if "stderr" in result.artifacts:
+#             logger.error("Stderr: %s", result.artifacts['stderr'])
+#         if "stdout" in result.artifacts:
+#             logger.error("Stdout: %s", result.artifacts['stdout'])
 
-    return result
+#     return result
 
 
 if __name__ == "__main__":
