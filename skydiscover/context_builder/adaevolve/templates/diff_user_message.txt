@@ -1,8 +1,3 @@
-# Current Solution Information
-- Main Metrics: 
-{metrics}
-- Focus areas: {improvement_areas}
-
 # Program Generation History
 ## Previous Attempts
 
@@ -11,6 +6,10 @@
 {other_context_programs}
 
 # Current Solution
+- Main Metrics:
+{metrics}
+- Focus areas: {improvement_areas}
+
 {current_program}
 
 {search_guidance}

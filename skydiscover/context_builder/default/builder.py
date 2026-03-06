@@ -96,7 +96,9 @@ class DefaultContextBuilder(ContextBuilder):
 
         # Format experiences
         metrics_str = self._format_metrics(program_metrics)
-        previous_attempts_section = self._format_previous_attempts(previous_programs)
+        previous_attempts_section = self._format_previous_attempts(
+            previous_programs, self.context_config.num_previous_attempts
+        )
         other_context_section = self._format_other_context_programs(
             other_context_programs, language
         )

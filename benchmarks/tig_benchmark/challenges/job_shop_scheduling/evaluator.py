@@ -11,13 +11,14 @@ from skydiscover.evaluation.evaluation_result import EvaluationResult
 
 logger = logging.getLogger("benchmarks.tig_benchmark.job_shop_scheduling.evaluator")
 
-NUM_SEEDS = 8
+NUM_SEEDS = 25
 TRACK_ID = "n=50,s=flow_shop"
 TIMEOUT = 60
 BUILD_TIMEOUT = 100
 
-CASCADE_STAGE2_SEEDS = 1
+CASCADE_STAGE2_SEEDS = 3
 CASCADE_STAGE3_SEEDS = NUM_SEEDS
+CASCADE_STAGE2_SCORE_THRESHOLD = 0.0099
 
 FAILURE_SCORE = -1_000_000.0
 
@@ -242,7 +243,18 @@ def evaluate_stage2(program_path: str) -> EvaluationResult:
         logger.info(f"Stage 2 (quick check): {quick_successful}/{quick_total} seeds valid — stopping")
         return _make_failure_result(compile_failure=False, success_failure=True)
 
-    logger.info(f"Stage 2 (quick check): {quick_successful}/{quick_total} seeds valid — proceeding to full run")
+    # Early stop: if stage 2 score is below threshold, don't proceed to full run.
+    quick_avg = sum(_stage_cache["qualities"]) / len(_stage_cache["qualities"]) if _stage_cache["qualities"] else 0.0
+    if quick_avg < CASCADE_STAGE2_SCORE_THRESHOLD:
+        logger.info(f"Stage 2 (quick check): score {quick_avg:.6f} below threshold {CASCADE_STAGE2_SCORE_THRESHOLD} — stopping")
+        return _make_result(
+            _stage_cache["qualities"],
+            _stage_cache["times"],
+            _stage_cache["successful_runs"],
+            _stage_cache["total_runs"],
+        )
+
+    logger.info(f"Stage 2 (quick check): {quick_successful}/{quick_total} seeds valid, score {quick_avg:.6f} — proceeding to full run")
 
     # All quick seeds passed — run remaining seeds for the full score.
     already_run = _stage_cache["total_runs"]
@@ -250,7 +262,7 @@ def evaluate_stage2(program_path: str) -> EvaluationResult:
     if seeds_to_run > 0:
         _run_additional_seeds(already_run, seeds_to_run)
 
-    logger.info(f"Stage 2 (full run): {_stage_cache['total_runs']} total seeds complete")
+    logger.info(f"Stage 2 (full run): {_stage_cache['successful_runs']}/{_stage_cache['total_runs']} seeds complete")
 
     return _make_result(
         _stage_cache["qualities"],

@@ -662,6 +662,13 @@ class AdaEvolveController(DiscoveryController):
         metrics = eval_result.metrics
         artifacts = eval_result.artifacts
 
+        # If the program failed to compile, treat as a retryable error so the
+        # retry loop in _run_normal_step sends the compiler output back to the LLM.
+        if metrics.get("program_successfully_compiles") == 0.0:
+            stderr = (artifacts or {}).get("stderr", "")
+            error_msg = f"Compilation failed. Fix the Rust errors below and try again:\n{stderr}" if stderr else "Compilation failed. Fix all Rust errors and try again."
+            return SerializableResult(error=error_msg, iteration=iteration)
+
         # Extract image_path from evaluator metrics (non-image mode fallback)
         if not image_path:
             image_path = (

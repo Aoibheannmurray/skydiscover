@@ -110,6 +110,7 @@ class ContextBuilderConfig:
     evaluator_system_message: str = "evaluator_system_message"
 
     suggest_simplification_after_chars: Optional[int] = 500
+    num_previous_attempts: int = 3
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -326,6 +327,7 @@ class DatabaseConfig:
 
     db_path: Optional[str] = None
     log_prompts: bool = True
+    save_prompts_as_txt: bool = False
 
 
 @dataclass

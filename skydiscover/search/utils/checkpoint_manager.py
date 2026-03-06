@@ -167,3 +167,18 @@ class CheckpointManager:
 
         with open(program_path, "w") as f:
             json.dump(program_dict, f, cls=SafeJSONEncoder)
+
+        if prompts and self.config.save_prompts_as_txt:
+            txt_path = os.path.join(programs_dir, f"{program.id}_prompt.txt")
+            with open(txt_path, "w") as f:
+                for template_key, prompt in prompts.items():
+                    f.write(f"{'=' * 60}\n")
+                    f.write(f"TEMPLATE: {template_key}\n")
+                    f.write(f"{'=' * 60}\n\n")
+                    f.write("--- SYSTEM ---\n\n")
+                    f.write(prompt.get("system", "") + "\n\n")
+                    f.write("--- USER ---\n\n")
+                    f.write(prompt.get("user", "") + "\n\n")
+                    for i, response in enumerate(prompt.get("responses", []), 1):
+                        f.write(f"--- RESPONSE {i} ---\n\n")
+                        f.write(response + "\n\n")

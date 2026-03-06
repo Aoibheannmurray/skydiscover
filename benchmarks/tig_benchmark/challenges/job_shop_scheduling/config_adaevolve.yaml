@@ -16,7 +16,7 @@
 #   and fill in the system_message with your problem description.
 
 # General settings
-max_iterations: 30
+max_iterations: 100
 checkpoint_interval: 5
 log_level: "INFO"
 random_seed: 42
@@ -40,10 +40,10 @@ llm:
 # Search configuration
 search:
   type: "adaevolve"
-  num_context_programs: 4
+  num_context_programs: 3
   database:
     # Population settings
-    population_size: 15
+    population_size: 16
     num_islands: 2
 
     # --- Adaptive search intensity ---
@@ -143,19 +143,22 @@ prompt:
     ============================================================
 
     - job_schedule: Vec<Vec<(machine_id, start_time)>>
-    - Length must equal num_jobs
-    - Each job must contain exactly its required number of operations
-    - Operations must respect precedence constraints
-    - No overlapping operations on same machine
-    - Only eligible machines may be used
+
+    These constraints must hold BY CONSTRUCTION — any violation results in a score of -1,000,000:
+    1. job_schedule.len() == num_jobs
+    2. job_schedule[j].len() == number of operations for job j's product
+    3. For each job, operations satisfy precedence: start_time[k] >= end_time[k-1]
+    4. Each operation uses an eligible machine: product_processing_times[product][op_idx].contains_key(&machine_id)
+    5. No two operations on the same machine have overlapping time intervals
+
+    Build your scheduler so these hold naturally during construction, not via post-hoc checks.
 
     TIME CONSTRAINTS & save_solution:
     - Each seed runs for a fixed wall-clock time limit (60 seconds) and is then forcibly terminated.
-    - Call `save_solution(job_schedule)` periodically throughout execution — not just at the end.
+    - Call save_solution(job_schedule) during the greedy phase of the algorithm so that you have a valid solution to evaluate.
+    - Call `save_solution(job_schedule)` whenever you find an improvement.
     - If the algorithm is terminated mid-run, the LAST saved solution is what gets evaluated.
-    - Never discard your best result: save whenever you find an improvement.
     - Do NOT return anything — only save_solution counts.
-    - Any invalid schedule results in a severe score penalty — always produce a feasible schedule.
     
     ============================================================
     ARCHITECTURAL REQUIREMENTS
@@ -174,9 +177,12 @@ prompt:
 
     Ensure:
     - Final solution is saved before block ends
-    - All braces are balanced
-    - No borrow checker violations
-    - Traits imported inside evolve block if required
+    - All braces are balanced — count them before submitting
+    - Traits and `use` statements needed inside the block go at the top of EVOLVE-BLOCK-START
+    - No simultaneous mutable and immutable borrows of the same variable
+    - Do not use `?` inside closures; use `match` or `if let` instead
+    - When mutating a Vec while iterating it, collect indices first then apply changes
+    - Nested functions inside the block must receive all needed data as parameters — they cannot capture outer variables by reference
 
     ============================================================
     OPTIMIZATION STRATEGY (STRONGLY ENCOURAGED)
@@ -239,16 +245,16 @@ prompt:
     - Do NOT define multiple hyperparameter structs.
 
   suggest_simplification_after_chars: null
-  num_previous_attempts: 0
+  num_previous_attempts: 2
   
 
 # Evaluator configuration
 evaluator:
-  timeout: 3000
+  timeout: 5000
   max_retries: 3
   cascade_evaluation: true
   cascade_thresholds: [0, 0]
 
 # Generation settings
 diff_based_generation: true
-max_solution_length: 60000
+max_solution_length: 70000
