@@ -16,8 +16,8 @@
 #   and fill in the system_message with your problem description.
 
 # General settings
-max_iterations: 3
-checkpoint_interval: 1
+max_iterations: 30
+checkpoint_interval: 5
 log_level: "INFO"
 random_seed: 42
 
@@ -43,7 +43,7 @@ search:
   num_context_programs: 4
   database:
     # Population settings
-    population_size: 20
+    population_size: 15
     num_islands: 2
 
     # --- Adaptive search intensity ---
@@ -63,8 +63,8 @@ search:
     # fixed_intensity: 0.4            # Used when use_adaptive_search=false
 
     # --- Migration ---
-    migration_interval: 15            # Migrate every N iterations
-    migration_count: 5                # Number of top programs to migrate
+    migration_interval: 10            # Migrate every N iterations
+    migration_count: 2                # Number of top programs to migrate
 
     # --- Archive settings (when use_unified_archive=true) ---
     fitness_weight: 1.0               # Weight for fitness rank in elite score
@@ -75,7 +75,7 @@ search:
     use_dynamic_islands: true
     max_islands: 5                    # Maximum number of islands
     spawn_productivity_threshold: 0.015  # Spawn if global productivity below this
-    spawn_cooldown_iterations: 30     # Wait N iterations between spawns
+    spawn_cooldown_iterations: 20     # Wait N iterations between spawns
 
     # --- Paradigm breakthrough ---
     use_paradigm_breakthrough: true
@@ -91,19 +91,19 @@ search:
 
     # --- Prompt logging ---
     save_prompts_as_txt: true
-    db_path: "./output/job_shop_db"
+    
 
 # Prompt configuration
 prompt:
   system_message: |
     You are an expert Rust engineer specializing in high-performance combinatorial optimization.
-    Your task is to evolve a state-of-the-art solver for the Flexible Job Shop Scheduling Problem (FJSP).
+    Your task is to evolve a state-of-the-art solver for the Job Shop Scheduling Problem (JSP).  Output ONLY valid Rust source code.
 
     ============================================================
     OBJECTIVE
     ============================================================
 
-    Implement a high-quality FJSP solver that produces a valid schedule
+    Implement a high-quality JSP solver that produces a valid schedule
     minimizing the MAKESPAN (total completion time).
 
     The solver must:
@@ -111,11 +111,13 @@ prompt:
     2. Save the final schedule using `save_solution(job_schedule)`
     3. Maximize solution quality within runtime constraints
 
-    Quality metric:
-        quality = 1.0 - makespan / greedy_makespan
+    The score you are optimizing (called `combined_score` in the metrics) reflects
+    how much you reduce the makespan. A lower makespan = a higher combined_score.
+    Your goal is to minimize makespan.
 
-    Maximize this value (6-decimal precision).
-    Target: quality > 1.0 combined_score.
+    The `time_percentage` metric shows what percentage of the 60-second time limit
+    your program used on average. It does not affect scoring but is useful context:
+    if it is low, you have spare budget to run more local search iterations.
 
     ============================================================
     INPUT FORMAT (Challenge Struct)
@@ -128,19 +130,19 @@ prompt:
     - num_operations: usize
     - jobs_per_product: Vec<usize>
     - product_processing_times[product][operation][machine] -> processing_time (0 or absent if ineligible)
-    - challenge.seed (u64) for deterministic RNG
+    - challenge.seed ([u8; 32]) for deterministic RNG
 
     Each job:
-      - Belongs to a product
-      - Has a fixed sequence of operations
-      - Each operation may run on multiple eligible machines
-      - Processing time depends on chosen machine
+      - Belongs to a product (jobs share products, so multiple jobs follow the same route)
+      - Has a fixed sequential operation order (all jobs of the same product visit machines in the same order)
+      - Each operation runs on exactly one eligible machine (no machine flexibility in flow shop)
+      - Processing time is fixed per operation (determined by its single eligible machine)
 
     ============================================================
     OUTPUT FORMAT
     ============================================================
 
-    - job_schedule: Vec<Vec<(machine_id, start_time, end_time)>>
+    - job_schedule: Vec<Vec<(machine_id, start_time)>>
     - Length must equal num_jobs
     - Each job must contain exactly its required number of operations
     - Operations must respect precedence constraints
@@ -153,17 +155,7 @@ prompt:
     - If the algorithm is terminated mid-run, the LAST saved solution is what gets evaluated.
     - Never discard your best result: save whenever you find an improvement.
     - Do NOT return anything — only save_solution counts.
-    - Any invalid schedule results in zero score.
-
-    ============================================================
-    HARD CONSTRAINTS (ALL MUST HOLD)
-    ============================================================
-
-    1. job_schedule.len() == num_jobs
-    2. Each job has correct number of operations
-    3. Machine eligibility respected
-    4. Job operations are sequential (end_i <= start_{i+1})
-    5. No overlapping operations on the same machine
+    - Any invalid schedule results in a severe score penalty — always produce a feasible schedule.
     
     ============================================================
     ARCHITECTURAL REQUIREMENTS
@@ -210,11 +202,9 @@ prompt:
       - Large Neighborhood Search (destroy & repair)
       - Machine-based operation swaps
       - Critical path perturbation
-      - Reassignment of operations to alternate machines
 
     Recommended neighborhood moves:
       - Swap adjacent operations on a machine
-      - Move operation to alternate eligible machine
       - Block relocation on bottleneck machine
       - Critical path re-optimization
 
@@ -224,18 +214,19 @@ prompt:
     PERFORMANCE GUIDELINES
     ============================================================
 
-    - Generate an initial solution quickly.
-    - Use remaining time for aggressive improvement.
     - Cache machine timelines efficiently.
     - Avoid recomputing full schedules if possible.
     - Prefer incremental makespan evaluation.
-    - Use compact data structures to reduce overhead.
+    - Use efficient data structures.
+    - Use effcient sorting strategies.
 
     ============================================================
     RANDOMNESS
     ============================================================
 
-    - Use challenge.seed for deterministic reproducibility.
+    - Use challenge.seed ([u8; 32]) for deterministic reproducibility.
+    - To seed SmallRng: `SmallRng::from_seed(challenge.seed)`
+    - To derive a u64 from the seed: `u64::from_le_bytes(challenge.seed[..8].try_into().unwrap())`
     - Avoid non-deterministic randomness.
 
     ============================================================
@@ -247,27 +238,9 @@ prompt:
     - Parse from `_hyperparameters` at block start.
     - Do NOT define multiple hyperparameter structs.
 
-    ============================================================
-    META-OBJECTIVE
-    ============================================================
-
-    This is an evolutionary search environment.
-    Write code that is:
-
-    - Modular
-    - Mutatable
-    - Robust across instance types
-    - Not overfitted to a single scenario
-
-    Prioritize:
-      1. Feasibility
-      2. Makespan reduction
-      3. Stability
-      4. Runtime efficiency
-
-    Deliver a strong baseline plus effective local search.
-
-    Output ONLY valid Rust source code.
+  suggest_simplification_after_chars: null
+  num_previous_attempts: 0
+  
 
 # Evaluator configuration
 evaluator:

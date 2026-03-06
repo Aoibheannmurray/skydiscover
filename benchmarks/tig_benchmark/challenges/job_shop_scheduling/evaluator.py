@@ -11,12 +11,12 @@ from skydiscover.evaluation.evaluation_result import EvaluationResult
 
 logger = logging.getLogger("benchmarks.tig_benchmark.job_shop_scheduling.evaluator")
 
-NUM_SEEDS = 2
+NUM_SEEDS = 8
 TRACK_ID = "n=50,s=flow_shop"
 TIMEOUT = 60
 BUILD_TIMEOUT = 100
 
-CASCADE_STAGE2_SEEDS = 2
+CASCADE_STAGE2_SEEDS = 1
 CASCADE_STAGE3_SEEDS = NUM_SEEDS
 
 FAILURE_SCORE = -1_000_000.0
@@ -141,35 +141,35 @@ def run_seeds_batch(
 def _make_failure_result(compile_failure: bool, success_failure: bool, stderr: str = "") -> EvaluationResult:
     return EvaluationResult(
         metrics={
-            "score": FAILURE_SCORE,
-            "time_pct": 0.0,
-            "compile_failure": 1.0 if compile_failure else 0.0,
-            "success_failure": 1.0 if success_failure else 0.0,
+            "combined_score": FAILURE_SCORE,
+            "time_percentage": 0.0,
+            "program_successfully_compiles": 0.0 if compile_failure else 1.0,
+            "produces_valid_solutions": 0.0 if success_failure else 1.0,
         },
         artifacts={"stderr": stderr} if stderr else {},
     )
 
 
 def _make_result(qualities: List[float], times: List[float], successful_runs: int, total_runs: int) -> EvaluationResult:
-    has_success_failure = successful_runs < total_runs
+    all_valid = successful_runs == total_runs
 
     if not qualities:
         return _make_failure_result(compile_failure=False, success_failure=True)
 
     avg_btb = sum(qualities) / len(qualities)
-    time_pct = (sum(times) / len(times) / TIMEOUT) * 100.0
+    time_percentage = (sum(times) / len(times) / TIMEOUT) * 100.0
 
     logger.info(
         f"Evaluation complete: score={avg_btb:.6f}, "
-        f"time_pct={time_pct:.1f}%, success_failure={has_success_failure}"
+        f"time_percentage={time_percentage:.1f}%, all_valid={all_valid}"
     )
 
     return EvaluationResult(
         metrics={
-            "score": float(avg_btb),
-            "time_pct": float(time_pct),
-            "compile_failure": 0.0,
-            "success_failure": 1.0 if has_success_failure else 0.0,
+            "combined_score": float(avg_btb),
+            "time_percentage": float(time_percentage),
+            "program_successfully_compiles": 1.0,
+            "produces_valid_solutions": 1.0 if all_valid else 0.0,
         },
     )
 
@@ -216,11 +216,10 @@ def evaluate_stage1(program_path: str) -> EvaluationResult:
     # combined_score used by the framework's _passes_threshold gate
     return EvaluationResult(
         metrics={
-            "score": 0.001,
             "combined_score": 0.001,
-            "time_pct": 0.0,
-            "compile_failure": 0.0,
-            "success_failure": 0.0,
+            "time_percentage": 0.0,
+            "program_successfully_compiles": 1.0,
+            "produces_valid_solutions": 1.0,
         },
     )
 
@@ -292,10 +291,10 @@ if __name__ == "__main__":
         print("\n" + "="*60)
         print("EVALUATION RESULTS")
         print("="*60)
-        print(f"Score (avg BTB):   {result.metrics['score']:.6f}")
-        print(f"Time Used:         {result.metrics['time_pct']:.1f}%")
-        print(f"Compile Failure:   {bool(result.metrics['compile_failure'])}")
-        print(f"Success Failure:   {bool(result.metrics['success_failure'])}")
+        print(f"Score (avg BTB):   {result.metrics['combined_score']:.6f}")
+        print(f"Time Used:         {result.metrics['time_percentage']:.1f}%")
+        print(f"Compiles:          {bool(result.metrics['program_successfully_compiles'])}")
+        print(f"Valid Solutions:   {bool(result.metrics['produces_valid_solutions'])}")
         print("="*60)
 
         if "stderr" in result.artifacts:

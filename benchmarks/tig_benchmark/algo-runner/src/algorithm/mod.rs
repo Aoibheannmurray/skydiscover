@@ -22,7 +22,7 @@ pub fn solve_challenge(
     // EVOLVE-BLOCK-START    
 
     
-    const DEFAULT_EFFORT: usize = 3;
+    const DEFAULT_EFFORT: usize = 6;
     const WORK_MIN_WEIGHT: f64 = 0.3;
     
     fn average_processing_time(operation: &HashMap<usize, u32>) -> f64 {
@@ -108,10 +108,6 @@ pub fn solve_challenge(
         false
     }
     
-    /// Event-driven greedy constructor:
-    /// - At each time, for each available machine, select a ready job using a dispatch rule
-    /// - Tie-break by earlier completion on that machine, then shorter proc time, then flexibility
-    /// - Does not require globally earliest completion across machines (improves feasibility/throughput)
     fn run_dispatch_rule(
         challenge: &Challenge,
         job_products: &[usize],
@@ -173,8 +169,11 @@ pub fn solve_challenge(
                             None => continue,
                         };
     
-                        // Compute completion time on this specific machine
+                        let earliest_end = earliest_end_time(time, &machine_available_time, op_times);
                         let machine_end = time.max(machine_available_time[machine]) + proc_time;
+                        if machine_end != earliest_end {
+                            continue;
+                        }
     
                         let flexibility = op_times.len();
                         let priority = match rule {
@@ -240,8 +239,11 @@ pub fn solve_challenge(
                             None => continue,
                         };
     
-                        // Compute completion time on this specific machine
+                        let earliest_end = earliest_end_time(time, &machine_available_time, op_times);
                         let machine_end = time.max(machine_available_time[machine]) + proc_time;
+                        if machine_end != earliest_end {
+                            continue;
+                        }
     
                         let flexibility = op_times.len();
                         let priority = match rule {
@@ -331,8 +333,6 @@ pub fn solve_challenge(
     }
     
     
-    /// Driver that derives restart/top-k counts from a single effort knob and runs the solver.
-    /// Smaller effort favors speed; larger effort increases randomized restarts and intensification.
     pub fn solve_challenge_with_effort(
         challenge: &Challenge,
         save_solution: &dyn Fn(&Solution) -> Result<()>,
@@ -341,13 +341,13 @@ pub fn solve_challenge(
         let (random_restarts, top_k) = if effort == 0 {
             (10usize, 0usize)
         } else if effort == 1 {
-            (60usize, 2usize)
+            (200usize, 2usize)
         } else {
-            let random_restarts = 60usize.saturating_add(10usize.saturating_mul(effort));
-            let top_k = (2usize.saturating_mul(effort)).min(6);
+            let random_restarts = 200usize.saturating_add(50usize.saturating_mul(effort));
+            let top_k = 2usize.saturating_mul(effort);
             (random_restarts, top_k)
         };
-        let local_search_tries = 1usize.saturating_add(1usize.saturating_mul(effort));
+        let local_search_tries = 1usize.saturating_add(3usize.saturating_mul(effort));
         solve_challenge_with_params(
             challenge,
             save_solution,
@@ -357,11 +357,6 @@ pub fn solve_challenge(
         )
     }
     
-    /// Parameterized driver:
-    /// 1) Deterministic warm-start over several dispatch rules
-    /// 2) Randomized restarts with top-k selection
-    /// 3) Focused re-sampling around best restarts
-    /// Saves any improving solution immediately to be robust under time cuts.
     fn solve_challenge_with_params(
         challenge: &Challenge,
         save_solution: &dyn Fn(&Solution) -> Result<()>,
