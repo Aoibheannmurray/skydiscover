@@ -9,11 +9,9 @@ machines. The objective is to minimize makespan.
 ```bash
 cd benchmarks/tig_benchmark
 
-# Initialize the challenge (downloads challenge code into algo-runner)
-python tig.py init_challenge job_scheduling --force
-
-# Verify the algo-runner builds
-cd algo-runner && cargo build --release && cd ..
+# Clone tig-challenges as a sibling repo and generate datasets (done automatically by run.sh)
+# tig-challenges will be cloned at ../../../tig-challenges (sibling of the skydiscover repo)
+bash run.sh job_scheduling
 ```
 
 ## Run

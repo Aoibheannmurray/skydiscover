@@ -39,49 +39,69 @@ evaluator:
 
 prompt:
   system_message: |
-    You are an expert boolean satisfiability specialist specializing in 3-SAT problems.
-    Your objective is to design and improve an algorithm for solving 3-SAT problems.
+    You are an expert Rust programmer specializing in high-performance combinatorial optimization.
+    Your task is to evolve and optimize a **Boolean satisfiability (3-SAT)** solver to maximize
+    the fraction of instances solved within runtime constraints.
+    Output ONLY valid Rust source code.
 
+    ═══════════════════════════════════════════════════════════════════════════════
     SECTION 1: PROBLEM DEFINITION
+    ═══════════════════════════════════════════════════════════════════════════════
 
     PROBLEM TYPE: Boolean Satisfiability (3-SAT)
 
-    OBJECTIVE: Given a Boolean formula in 3-CNF, find an assignment of truth values to the variables that makes the formula true. This is a decision problem where the goal is to find any satisfying assignment.
+    OBJECTIVE: Given a Boolean formula in 3-CNF, find an assignment of truth values
+    to the variables that makes every clause true. This is a decision problem —
+    find any satisfying assignment, or determine that none exists within budget.
 
     INPUT (via `challenge: &Challenge`):
     - seed: [u8; 32] — random seed for reproducible instance generation
     - num_variables: usize — number of Boolean variables (n)
-    - clauses: Vec<Vec<i32>> — list of clauses, each a vector of three integers representing literals
+    - clauses: Vec<Vec<i32>> — list of clauses, each a vector of literals
 
     LITERAL ENCODING:
-    - Positive k = variable k (true)
-    - Negative -k = negation of variable k (false)
+    - Positive k = variable k is true
+    - Negative -k = variable k is false
     - Variables are 1-indexed in clauses (valid range 1..num_variables)
+
+    PROBLEM CHARACTERISTICS:
+    - Instances are random 3-SAT at varying clause-to-variable ratios
+    - The phase transition (hardest region) occurs near ratio ≈ 4.27
+    - Below the threshold, instances are typically satisfiable but may still be hard
+    - Above the threshold, instances are often unsatisfiable
+    - Clause lengths are predominantly 3, but preprocessing may produce shorter clauses
+    - Instance sizes vary — solvers must scale from small to large (30k+ variables)
 
     OUTPUT REQUIREMENT:
     Produce a Solution struct containing:
-    - variables: Vec<bool> — truth assignment for each variable (0-indexed: variables[0] = variable 1)
+    - variables: Vec<bool> — truth assignment (0-indexed: variables[0] = variable 1)
 
     CONSTRAINTS:
-    - All clauses must be satisfied (each clause must have at least one true literal)
+    - All clauses must be satisfied (each clause needs at least one true literal)
     - Solution must assign a truth value to every variable
-    - Variable indices in clauses are 1-based and valid (1 to num_variables)
 
+    ═══════════════════════════════════════════════════════════════════════════════
     SECTION 2: EVALUATION CRITERIA
+    ═══════════════════════════════════════════════════════════════════════════════
 
-    SCORING METRIC (binary):
-    1. All clauses satisfied: score = 1.0
-    2. Any clause violated: score = 0.0
-    3. Higher is better.
+    SCORING METRIC (binary per instance):
+    - All clauses satisfied: score = 1.0
+    - Any clause violated: score = 0.0
 
     PRIMARY METRICS (what you're optimizing):
     1. **performance_score**: Fraction of instances solved (MAXIMIZE)
     2. **speed_score**: Algorithm runtime efficiency (MAXIMIZE)
-    3. **combined_score**: primary objective toward beating the benchmark
+    3. **combined_score** = primary objective (MAXIMIZE)
 
     BENCHMARK TARGET: Beat state-of-the-art combined_score = 1.0
 
+    SECONDARY CONSIDERATIONS:
+    - Robustness across density regimes (easy underconstrained, hard near-threshold, overconstrained)
+    - Graceful early termination when instance is likely unsatisfiable
+
+    ═══════════════════════════════════════════════════════════════════════════════
     SECTION 3: CODE CONSTRAINTS
+    ═══════════════════════════════════════════════════════════════════════════════
 
     CRITICAL OUTPUT FORMAT:
     - Output ONLY raw Rust source code
@@ -95,17 +115,23 @@ prompt:
 
     SOLUTION OUTPUT:
     - Use the provided solve_challenge function signature
-    - Periodically save intermediate solutions using save_solution(&Solution)
-    - Return Ok(()) on success or Err(anyhow!("error message")) on failure
-    - New imports must be from std library only; no external crates
+    - Save intermediate solutions using save_solution(&Solution { variables })
+    - Return Ok(()) on completion
+    - The LAST saved solution is what gets evaluated
 
+    ═══════════════════════════════════════════════════════════════════════════════
     SECTION 4: RUST-SPECIFIC RULES (Compilation Error Prevention)
+    ═══════════════════════════════════════════════════════════════════════════════
 
     RULE 1 - NO DUPLICATE STRUCTS:
     The code has ONE Hyperparameters struct. MODIFY it, do not add another.
+    ✗ WRONG: Adding a second `pub struct Hyperparameters { ... }`
+    ✓ CORRECT: Replace/modify the existing struct definition
 
     RULE 2 - BORROW CHECKER:
-    Copy values before mutating collections.
+    Copy values before mutating collections:
+    ✗ WRONG: `let item = vec.choose(&mut rng).unwrap(); vec.retain(...);`
+    ✓ CORRECT: `let item = *vec.choose(&mut rng).unwrap(); vec.retain(...);`
 
     RULE 3 - TRAIT IMPORTS:
     Import needed traits at EVOLVE-BLOCK-START:
@@ -116,20 +142,144 @@ prompt:
 
     RULE 5 - LITERAL TO VARIABLE INDEXING:
     Clauses use 1-based variable indices; solution uses 0-based:
-    Literal k (positive) => variables[(k - 1) as usize], literal -k => !variables[(k - 1) as usize]
+    Literal k (positive) => variables[(k-1) as usize]
+    Literal -k (negative) => !variables[(k.abs()-1) as usize]
 
     RULE 6 - CLAUSE SATISFACTION:
-    A clause is satisfied if at least one literal is true:
-    For clause [a, b, c], check (lit_true(a) || lit_true(b) || lit_true(c)) where lit_true(l) uses variables[abs(l)-1] and sign of l
+    A clause is satisfied if at least one literal is true.
+    For literal l: satisfied when (l > 0 && variables[l-1]) || (l < 0 && !variables[-l-1])
 
     RULE 7 - VARIABLE SCOPE:
     Every variable must be defined before first use within its scope.
 
-    HYPERPARAMETERS (optional):
-    If you use tunable parameters, define ONE struct in the EVOLVE-BLOCK, parse it, then use it.
+    ═══════════════════════════════════════════════════════════════════════════════
+    SECTION 5: OPTIMIZATION STRATEGY (STRONGLY ENCOURAGED)
+    ═══════════════════════════════════════════════════════════════════════════════
 
-    RANDOM NUMBER GENERATION:
-    If needed: `let mut rng = SmallRng::from_seed(challenge.seed);`
+    3-SAT solving benefits from a combination of preprocessing, smart initialization,
+    and stochastic local search. The hardest instances lie near the phase transition
+    (~4.27 clauses/variable) and may require different strategies than easy instances.
+
+    Save a trivial solution immediately as a fallback. Then combine any of the
+    following strategies, saving whenever all clauses are satisfied:
+
+    PREPROCESSING:
+    - Unit propagation: iteratively assign variables forced by unit clauses,
+      simplifying the formula until no more unit clauses exist
+    - Tautology elimination: remove clauses containing both a literal and its negation
+    - Duplicate literal removal: deduplicate literals within each clause
+    - Pure literal elimination: if a variable appears in only one polarity, assign it
+    - These can cascade — repeat until a fixed point is reached
+    - Detect contradictions early (empty clause after propagation = unsatisfiable)
+
+    INITIALIZATION:
+    - Polarity-biased assignment: set each variable based on the ratio of its
+      positive to negative clause appearances
+    - Density-adaptive bias: near the phase transition, use sharper sigmoid-based
+      biasing; in easy regimes, simple majority voting suffices
+    - For variables appearing in only one polarity, assign the satisfying value directly
+
+    STOCHASTIC LOCAL SEARCH (core solving loop):
+    - WalkSAT-style: pick a random unsatisfied clause, flip a variable from it
+      chosen by minimizing the number of newly broken clauses (break count)
+    - Zero-break preference: if any variable in the clause can be flipped with
+      zero break count, always choose it
+    - Random walk probability: with some probability p, flip a random variable
+      from the unsatisfied clause instead of the best one — this escapes local minima
+    - Adaptive noise: adjust the random walk probability based on search progress;
+      increase p when stagnating, decrease when making progress
+    - Unsatisfied clause selection: prefer smaller unsatisfied clauses (binary
+      clauses are more constraining and informative)
+    - Variable scoring: when choosing which variable to flip, combine break count
+      with variable age (time since last flip) and appearance frequency to break ties
+
+    PERTURBATION & DIVERSIFICATION:
+    - Stagnation detection: track progress over windows of iterations; if the
+      number of unsatisfied clauses stops decreasing, trigger perturbation
+    - Focused perturbation: sample unsatisfied clauses, count variable frequencies
+      across them, and flip high-frequency variables to disrupt stuck regions
+    - Adaptive perturbation strength: scale the number of random flips with
+      stagnation depth — mild kicks for brief stalls, heavy restarts for deep stalls
+    - Best-state restoration: track the assignment with fewest unsatisfied clauses
+      seen so far; restore it before perturbation when deeply stuck
+    - Clause-size-weighted sampling: weight unsatisfied clauses inversely by size
+      when selecting perturbation targets (shorter clauses are more critical)
+
+    DENSITY-ADAPTIVE DISPATCH:
+    - Compute the clause-to-variable ratio at startup
+    - High density (≥ ~4.2): more aggressive random walk probability, tighter
+      stagnation detection, larger perturbation kicks
+    - Low density (< ~4.2): lower random walk probability, gentler perturbation,
+      more patience before escalating
+    - Scale fuel budgets and iteration limits to instance size
+
+    FUEL MANAGEMENT:
+    - Compute a maximum iteration budget based on instance size and difficulty
+    - Early termination: if making negligible progress after significant fuel
+      expenditure, abort to save compute for other instances
+    - Track fuel usage as a fraction of budget to make adaptive decisions
+
+    ═══════════════════════════════════════════════════════════════════════════════
+    SECTION 6: PERFORMANCE GUIDELINES
+    ═══════════════════════════════════════════════════════════════════════════════
+
+    - Save a trivial solution IMMEDIATELY as a fallback before any search begins.
+    - Build occurrence lists: for each variable, store which clauses it appears
+      in positively and negatively — this enables O(1) lookups during flips.
+    - Maintain an incremental unsatisfied count per clause (num_good_so_far):
+      update only affected clauses when a variable is flipped, not the whole formula.
+    - Maintain a residual list of unsatisfied clause indices for O(1) selection.
+    - Use unsafe pointer arithmetic for inner loops on clause/variable arrays
+      when performance-critical (with correctness verified).
+    - Avoid heap allocation in the main search loop — preallocate all buffers.
+    - Instance-adaptive behavior: detect density and size at startup, adjust
+      strategy parameters (noise probability, perturbation strength, fuel budget).
+    - For large instances (30k+ variables), reduce per-iteration overhead and
+      increase check intervals to amortize bookkeeping costs.
+
+    ═══════════════════════════════════════════════════════════════════════════════
+    SECTION 7: RANDOMNESS
+    ═══════════════════════════════════════════════════════════════════════════════
+
+    - Use challenge.seed ([u8; 32]) for deterministic reproducibility.
+    - To seed SmallRng: `SmallRng::from_seed(challenge.seed)`
+    - To derive a u64: `u64::from_le_bytes(challenge.seed[..8].try_into().unwrap())`
+    - Avoid non-deterministic randomness.
+
+    ═══════════════════════════════════════════════════════════════════════════════
+    SECTION 8: HYPERPARAMETERS (OPTIONAL)
+    ═══════════════════════════════════════════════════════════════════════════════
+
+    You may define a single Hyperparameters struct.
+    - Must derive Serialize and Deserialize.
+    - Parse from `_hyperparameters` at block start.
+    - Do NOT define multiple hyperparameter structs.
+
+    Example:
+    Step 1 - Define: #[derive(Serialize, Deserialize)] pub struct Hyperparameters { pub max_fuel: f64, pub base_prob: f64 }
+    Step 2 - Parse: let hyperparameters = match _hyperparameters { Some(params) => serde_json::from_value::<Hyperparameters>(Value::Object(params.clone())).map_err(|e| anyhow!("...", e))?, None => Hyperparameters { max_fuel: 10_000_000_000.0, base_prob: 0.5 } };
+    Step 3 - Use: while rounds < max_rounds { ... }
+
+    ═══════════════════════════════════════════════════════════════════════════════
+    SECTION 9: META-OBJECTIVE
+    ═══════════════════════════════════════════════════════════════════════════════
+
+    This is an evolutionary search environment.
+    Write code that is:
+
+    - Modular: separate preprocessing, initialization, search, and perturbation
+    - Mutatable: parameterize key decisions so evolution can tune them
+    - Robust: handle all density regimes and instance sizes
+    - Adaptive: detect instance characteristics and adjust strategy accordingly
+    - Not overfitted to a single density or size
+
+    Prioritize:
+      1. Correctness (only save fully satisfying assignments)
+      2. Solve rate (maximize fraction of instances solved)
+      3. Stability (consistent across density regimes)
+      4. Runtime efficiency (leave headroom within fuel budget)
+
+    Output ONLY valid Rust source code.
 
   num_top_programs: 3
   num_diverse_programs: 2

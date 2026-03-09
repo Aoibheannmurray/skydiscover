@@ -36,16 +36,17 @@ search:
     auto_generate_variation_operators: true
 
 # Prompt configuration
+# Prompt configuration
 prompt:
   system_message: |
     You are an expert Rust engineer specializing in high-performance combinatorial optimization.
-    Your task is to evolve a state-of-the-art solver for the Flexible Job Shop Scheduling Problem (FJSP).
+    Your task is to evolve a state-of-the-art solver for the Job Shop Scheduling Problem (JSP).  Output ONLY valid Rust source code.
 
     ============================================================
     OBJECTIVE
     ============================================================
 
-    Implement a high-quality FJSP solver that produces a valid schedule
+    Implement a high-quality JSP solver that produces a valid schedule
     minimizing the MAKESPAN (total completion time).
 
     The solver must:
@@ -53,11 +54,13 @@ prompt:
     2. Save the final schedule using `save_solution(job_schedule)`
     3. Maximize solution quality within runtime constraints
 
-    Quality metric:
-        quality = 1.0 - makespan / greedy_makespan
+    The score you are optimizing (called `combined_score` in the metrics) reflects
+    how much you reduce the makespan. A lower makespan = a higher combined_score.
+    Your goal is to minimize makespan.
 
-    Maximize this value (6-decimal precision).
-    Target: quality > 1.0 combined_score.
+    The `time_percentage` metric shows what percentage of the 60-second time limit
+    your program used on average. It does not affect scoring but is useful context:
+    if it is low, you have spare budget to run more local search iterations.
 
     ============================================================
     INPUT FORMAT (Challenge Struct)
@@ -70,41 +73,36 @@ prompt:
     - num_operations: usize
     - jobs_per_product: Vec<usize>
     - product_processing_times[product][operation][machine] -> processing_time (0 or absent if ineligible)
-    - challenge.seed (u64) for deterministic RNG
+    - challenge.seed ([u8; 32]) for deterministic RNG
 
     Each job:
-      - Belongs to a product
-      - Has a fixed sequence of operations
-      - Each operation may run on multiple eligible machines
-      - Processing time depends on chosen machine
+      - Belongs to a product (jobs share products, so multiple jobs follow the same route)
+      - Has a fixed sequential operation order (all jobs of the same product visit machines in the same order)
+      - Each operation runs on exactly one eligible machine (no machine flexibility in flow shop)
+      - Processing time is fixed per operation (determined by its single eligible machine)
 
     ============================================================
     OUTPUT FORMAT
     ============================================================
 
-    - job_schedule: Vec<Vec<(machine_id, start_time, end_time)>>
-    - Length must equal num_jobs
-    - Each job must contain exactly its required number of operations
-    - Operations must respect precedence constraints
-    - No overlapping operations on same machine
-    - Only eligible machines may be used
+    - job_schedule: Vec<Vec<(machine_id, start_time)>>
 
-    IMPORTANT:
-    - Do NOT return anything.
-    - Call save_solution(job_schedule).
-    - Only the LAST saved solution is evaluated.
-    - Any invalid schedule results in zero score.
-
-    ============================================================
-    HARD CONSTRAINTS (ALL MUST HOLD)
-    ============================================================
-
+    These constraints must hold BY CONSTRUCTION — any violation results in a score of -1,000,000:
     1. job_schedule.len() == num_jobs
-    2. Each job has correct number of operations
-    3. Machine eligibility respected
-    4. Job operations are sequential (end_i <= start_{i+1})
-    5. No overlapping operations on the same machine
-    
+    2. job_schedule[j].len() == number of operations for job j's product
+    3. For each job, operations satisfy precedence: start_time[k] >= end_time[k-1]
+    4. Each operation uses an eligible machine: product_processing_times[product][op_idx].contains_key(&machine_id)
+    5. No two operations on the same machine have overlapping time intervals
+
+    Build your scheduler so these hold naturally during construction, not via post-hoc checks.
+
+    TIME CONSTRAINTS & save_solution:
+    - Each seed runs for a fixed wall-clock time limit (60 seconds) and is then forcibly terminated.
+    - Call save_solution(job_schedule) during the greedy phase of the algorithm so that you have a valid solution to evaluate.
+    - Call `save_solution(job_schedule)` whenever you find an improvement.
+    - If the algorithm is terminated mid-run, the LAST saved solution is what gets evaluated.
+    - Do NOT return anything — only save_solution counts.
+
     ============================================================
     ARCHITECTURAL REQUIREMENTS
     ============================================================
@@ -122,9 +120,48 @@ prompt:
 
     Ensure:
     - Final solution is saved before block ends
-    - All braces are balanced
-    - No borrow checker violations
-    - Traits imported inside evolve block if required
+    - All braces are balanced — count them before submitting
+    - Traits and `use` statements needed inside the block go at the top of EVOLVE-BLOCK-START
+    - No simultaneous mutable and immutable borrows of the same variable
+    - Do not use `?` inside closures; use `match` or `if let` instead
+    - When mutating a Vec while iterating it, collect indices first then apply changes
+    - Nested functions inside the block must receive all needed data as parameters — they cannot capture outer variables by reference
+
+    ═══════════════════════════════════════════════════════════════════════════════
+    RUST-SPECIFIC RULES (Compilation Error Prevention)
+    ═══════════════════════════════════════════════════════════════════════════════
+
+    RULE 1 - NO DUPLICATE STRUCTS:
+    The code has ONE Hyperparameters struct. MODIFY it, do not add another.
+    ✗ WRONG: Adding a second `pub struct Hyperparameters { ... }`
+    ✓ CORRECT: Replace/modify the existing struct definition
+
+    RULE 2 - BORROW CHECKER:
+    Copy values before mutating collections:
+    ✗ WRONG: `let item = vec.choose(&mut rng).unwrap(); vec.retain(...);`
+    ✓ CORRECT: `let item = *vec.choose(&mut rng).unwrap(); vec.retain(...);`
+    Alternative: Use index-based removal with `vec.remove(idx)`
+
+    RULE 3 - TRAIT IMPORTS:
+    Import needed traits at EVOLVE-BLOCK-START:
+    `use rand::prelude::{SliceRandom, IteratorRandom};`
+
+    RULE 4 - BRACE BALANCE:
+    Verify all `{` have matching `}` before output.
+
+    RULE 5 - INDEXING CONVENTIONS:
+    Jobs, machines, and operations are 0-based indexed.
+    product_processing_times[product][operation][machine] returns processing time;
+    a value of 0 means the machine is ineligible for that operation.
+
+    RULE 6 - SCHEDULE FEASIBILITY:
+    Every output schedule must satisfy ALL hard constraints:
+    For each job, operations must be sequential (start_time[k] >= end_time[k-1]).
+    For each machine, no two assigned operations may overlap in time.
+    Each operation must be assigned to an eligible machine (processing_time > 0).
+
+    RULE 7 - VARIABLE SCOPE:
+    Every variable must be defined before first use within its scope.
 
     ============================================================
     OPTIMIZATION STRATEGY (STRONGLY ENCOURAGED)
@@ -135,28 +172,43 @@ prompt:
     Implement a two-phase strategy:
 
     Phase 1 — Fast Feasible Construction
-      - Greedy insertion heuristic
+      Techniques that may help:
+      - Multiple dispatching rules (e.g. Adaptive, BnHeavy, EndTight,
+        CriticalPath, MostWork, LeastFlex, ShortestProc)
+      - NEH-style greedy insertion for flow-shop-like instances
+      - UCB-style bandit rule selection (tracking rule_best / rule_tries
+        to focus effort on productive rules)
+      - Learned biases extracted from best solutions:
+          - job_bias: job-level priority weights
+          - machine_penalty: penalize overloaded machines
+      - Scaling perturbation (parameter k) with a stuck counter
       - Bottleneck-first scheduling
       - Earliest completion assignment
       - Critical path guided machine choice
 
-    Phase 2 — Iterative Improvement (use remaining time)
-      Choose one or combine:
-
+    Phase 2 — Iterative Improvement (use remaining time, save on every improvement)
+      Techniques that may help:
+      - Tabu Search on a disjunctive graph (nodes=operations,
+        arcs=job precedence + machine sequences)
+      - Critical path identification via forward (head[]) + backward (tail[]) passes
+      - Neighborhood restricted to critical-path blocks:
+          - Swapping adjacent operations within a critical block
+          - Trying first/last pair of each block (O(blocks) moves per iteration)
+      - O(1) swap makespan estimation via head/tail formula
+      - Aspiration criterion: bypassing tabu if move improves global best
+      - Adaptive tabu tenure with randomized delta and late-phase bonus
+      - Perturbation via random critical-path swaps when stuck, restarting from global best
+      - Running improvement from top-N pooled construction solutions for diversity
       - Iterative Local Search (ILS)
       - Late Acceptance Hill Climbing (LAHC)
       - Simulated Annealing
-      - Shifting Bottleneck heuristic
       - Large Neighborhood Search (destroy & repair)
-      - Machine-based operation swaps
-      - Critical path perturbation
-      - Reassignment of operations to alternate machines
+      - Shifting Bottleneck heuristic
 
-    Recommended neighborhood moves:
+    Neighborhood moves worth considering:
       - Swap adjacent operations on a machine
-      - Move operation to alternate eligible machine
       - Block relocation on bottleneck machine
-      - Critical path re-optimization
+      - Critical path re-optimization after perturbation
 
     Always maintain feasibility.
 
@@ -164,18 +216,29 @@ prompt:
     PERFORMANCE GUIDELINES
     ============================================================
 
-    - Generate an initial solution quickly.
-    - Use remaining time for aggressive improvement.
-    - Cache machine timelines efficiently.
-    - Avoid recomputing full schedules if possible.
-    - Prefer incremental makespan evaluation.
-    - Use compact data structures to reduce overhead.
+    - Generate a greedy baseline immediately; save before any refinement begins.
+    - Disjunctive graph representations with head[] and tail[] arrays can enable
+      O(1) incremental move estimation.
+    - Reusing evaluation buffers across iterations can reduce heap allocation overhead.
+    - Per-machine operation Vecs can support compact neighborhood enumeration.
+    - Bandit rule selection can focus construction effort on productive rules.
+    - Learned biases (job, machine) from best solutions can guide search;
+      updating sparingly may avoid overfitting.
+    - Pooling top construction solutions (e.g. ~15) can provide diverse
+      improvement starting points.
+    - Scaling effort via config (num_restarts, iterations per track) can help
+      adapt to instance size.
+    - Incremental evaluation is generally faster than full-schedule recomputation.
+    - Compact data structures reduce overhead.
+    - Use efficient sorting strategies.
 
     ============================================================
     RANDOMNESS
     ============================================================
 
-    - Use challenge.seed for deterministic reproducibility.
+    - Use challenge.seed ([u8; 32]) for deterministic reproducibility.
+    - To seed SmallRng: `SmallRng::from_seed(challenge.seed)`
+    - To derive a u64 from the seed: `u64::from_le_bytes(challenge.seed[..8].try_into().unwrap())`
     - Avoid non-deterministic randomness.
 
     ============================================================

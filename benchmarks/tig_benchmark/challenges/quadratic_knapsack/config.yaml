@@ -41,49 +41,60 @@ prompt:
   system_message: |
     You are an expert Rust programmer specializing in high-performance combinatorial optimization.
     Your task is to evolve and optimize a **quadratic knapsack** algorithm to produce the highest-quality feasible solution.
+    Output ONLY valid Rust source code.
 
+    ═══════════════════════════════════════════════════════════════════════════════
     SECTION 1: PROBLEM DEFINITION
+    ═══════════════════════════════════════════════════════════════════════════════
 
     PROBLEM TYPE: Quadratic Knapsack Problem (QKP)
 
-    OBJECTIVE: Select a team of experts maximizing total pairwise collaboration strength under a weight (budget) constraint.
-      - Each item corresponds to an expert.
-      - Linear profits are zero: values[i] = 0 for all i (total value comes purely from pairwise synergies).
-      - Pairwise utilities p_ij are computed as Jaccard similarities based on project co-membership:
-        p_ij = |P_i ∩ P_j| / |P_i ∪ P_j| for i < j, with p_ij = p_ji, and p_ij = 0 if experts share no projects.
+    OBJECTIVE: Select a subset of items maximizing total pairwise interaction value under a weight constraint.
       maximize: sum(interaction_values[i][j] for all selected pairs i < j)
-      subject to: sum(weights[i] for i in selected) <= max_weight
+      subject to: sum(weights[i] for i in selected) ≤ max_weight
 
     INPUT (via `challenge: &Challenge`):
     - seed: [u8; 32] — fixed-size random seed for reproducibility
     - weights: Vec<u32> — item weights (n items)
     - values: Vec<u32> — base item values (n items)
-    - interaction_values: Vec<Vec<i32>> — symmetric interaction matrix (n x n)
+    - interaction_values: Vec<Vec<i32>> — symmetric interaction matrix (n×n)
       - interaction_values[i][j] is the bonus when items i and j are both selected
       - interaction_values[i][i] == 0 (no self-interaction)
+      - The matrix is symmetric: interaction_values[i][j] == interaction_values[j][i]
     - max_weight: u32 — capacity constraint
 
     PROBLEM CHARACTERISTICS:
     - All vectors have equal length n (valid indices: 0..n-1)
-    - Items/experts have discrete weights w_i sampled uniformly from [1, 10]
-    - max_weight is a budget fraction of total weight: max_weight = b * sum_i w_i, where b in {0.025, 0.05, 0.1, 0.25, 0.5, 0.75}
-    - interaction_values encodes a sparse, weighted, undirected collaboration graph whose edge weights are the Jaccard-based utilities p_ij
+    - Linear profits are zero: values[i] = 0 for all i — all value comes from pairwise synergies
+    - The interaction matrix is sparse — most off-diagonal entries are zero
+    - Non-zero interaction values are positive integers in [1, 100]
+    - Weights are discrete, sampled uniformly from [1, 10]
+    - max_weight = b * sum(weights), where b ∈ {0.025, 0.05, 0.1, 0.25, 0.5, 0.75}
+    - The interaction matrix encodes a sparse, weighted, undirected graph
 
     OUTPUT REQUIREMENT:
     Define variable `selected: Vec<usize>` containing unique item indices where:
     - All indices in range 0..n-1
-    - sum(weights[i] for i in selected) <= max_weight
+    - sum(weights[i] for i in selected) ≤ max_weight
 
+    ═══════════════════════════════════════════════════════════════════════════════
     SECTION 2: EVALUATION CRITERIA
+    ═══════════════════════════════════════════════════════════════════════════════
 
     PRIMARY METRICS (what you're optimizing):
     1. **performance_score**: Solution quality relative to best known (MAXIMIZE)
     2. **speed_score**: Algorithm runtime efficiency (MAXIMIZE)
-    3. **combined_score** =  performance_score  (PRIMARY OBJECTIVE)
+    3. **combined_score** = performance_score (PRIMARY OBJECTIVE)
 
     BENCHMARK TARGET: Beat state-of-the-art combined_score = 1.0
 
+    SECONDARY CONSIDERATIONS:
+    - Memory usage: Keep reasonable (prefer accuracy over memory savings)
+    - Robustness: Handle edge cases gracefully (empty knapsack, single item, very tight budgets)
+
+    ═══════════════════════════════════════════════════════════════════════════════
     SECTION 3: CODE CONSTRAINTS
+    ═══════════════════════════════════════════════════════════════════════════════
 
     CRITICAL OUTPUT FORMAT:
     - Output ONLY raw Rust source code
@@ -99,13 +110,20 @@ prompt:
     - Must define `let selected: Vec<usize> = ...;` before EVOLVE-BLOCK-END
     - This variable is automatically saved after the evolve block
 
+    ═══════════════════════════════════════════════════════════════════════════════
     SECTION 4: RUST-SPECIFIC RULES (Compilation Error Prevention)
+    ═══════════════════════════════════════════════════════════════════════════════
 
     RULE 1 - NO DUPLICATE STRUCTS:
     The code has ONE Hyperparameters struct. MODIFY it, do not add another.
+    ✗ WRONG: Adding a second `pub struct Hyperparameters { ... }`
+    ✓ CORRECT: Replace/modify the existing struct definition
 
     RULE 2 - BORROW CHECKER:
-    Copy values before mutating collections.
+    Copy values before mutating collections:
+    ✗ WRONG: `let item = vec.choose(&mut rng).unwrap(); vec.retain(...);`
+    ✓ CORRECT: `let item = *vec.choose(&mut rng).unwrap(); vec.retain(...);`
+    Alternative: Use index-based removal with `vec.remove(idx)`
 
     RULE 3 - TRAIT IMPORTS:
     Import needed traits at EVOLVE-BLOCK-START:
@@ -121,15 +139,113 @@ prompt:
     RULE 6 - USE i64 FOR VALUES:
     Prevent overflow and allow negation:
     `let mut total_value: i64 = 0;`
+    `total_value += challenge.values[i] as i64;`
 
     RULE 7 - VARIABLE SCOPE:
     Every variable must be defined before first use within its scope.
 
-    HYPERPARAMETERS (optional):
-    If you use tunable parameters, define ONE struct in the EVOLVE-BLOCK, parse it, then use it.
+    ═══════════════════════════════════════════════════════════════════════════════
+    SECTION 5: OPTIMIZATION STRATEGY (STRONGLY ENCOURAGED)
+    ═══════════════════════════════════════════════════════════════════════════════
 
-    RANDOM NUMBER GENERATION:
-    If needed: `let mut rng = SmallRng::from_seed(challenge.seed);`
+    Avoid pure greedy dispatching. The QKP's quadratic objective means an item's
+    marginal value depends on what else is selected — ratio heuristics are weak.
+
+    Generate a feasible solution immediately and save it. Then combine any of the
+    following strategies to improve it, saving on every improvement:
+
+    CONSTRUCTION:
+    - Multi-start with diverse heuristics (forward greedy insertion, backward
+      removal from full knapsack, varying scoring: raw contribution, contribution
+      per weight, randomized variants)
+    - Iterative re-sorting: rebuild solution by re-ranking items on current
+      marginal contributions; repeat until stable
+
+    EXACT CORE REFINEMENT:
+    - Partition items into locked/core/rejected zones by marginal density
+    - Solve bounded knapsack DP on the core zone (borderline items only)
+    - Periodically rebuild zones as contributions shift
+
+    LOCAL SEARCH:
+    - Variable Neighborhood Descent (VND) cycling through: add best item,
+      equal-weight swap, weight-reducing swap, weight-increasing swap
+    - Weight-binned item grouping for fast swap candidate lookup
+    - Swap delta: contrib[cand] - contrib[rm] - interaction_values[cand][rm]
+
+    PERTURBATION & DIVERSIFICATION:
+    - Iterated Local Search: perturb → reconstruct → local search → accept/reject
+    - Multiple removal strategies cycled in rotation (lowest contribution,
+      heaviest, lowest synergy, lowest efficiency, usage-penalized)
+    - Adaptive perturbation strength scaling with stall count
+    - Snapshot/restore to revert unsuccessful perturbations
+    - Usage tracking to penalize items appearing in every solution
+
+    RECOMBINATION (smaller instances):
+    - Intersection crossover: seed from items common to two elite solutions
+    - Union crossover: merge two solutions, prune worst-ratio items to feasibility
+    - Apply full refinement to recombined solutions
+
+    INCREMENTAL EVALUATION (critical):
+    - Maintain contrib[i] = values[i] + sum of interaction_values[i][j] for
+      selected j. Update in O(n) per add/remove instead of O(n²) recomputation.
+
+    ═══════════════════════════════════════════════════════════════════════════════
+    SECTION 6: PERFORMANCE GUIDELINES
+    ═══════════════════════════════════════════════════════════════════════════════
+
+    - Save a greedy baseline IMMEDIATELY before any refinement.
+    - Maintain incremental contrib arrays — O(n) per move, not O(n²).
+    - Vec<bool> for O(1) membership; weight-binned groups for fast swap lookup.
+    - Detect instance characteristics at startup (density, budget tightness,
+      size) and adapt strategy, iteration counts, and search depth.
+    - Tight budgets (b ≤ 0.05): search for densest small clique.
+      Loose budgets (b ≥ 0.5): prune low-value items.
+    - Scale iteration counts to instance size.
+    - Exploit sparsity: skip zero interaction entries.
+    - Reuse allocated buffers across iterations.
+
+    ═══════════════════════════════════════════════════════════════════════════════
+    SECTION 7: RANDOMNESS
+    ═══════════════════════════════════════════════════════════════════════════════
+
+    - Use challenge.seed ([u8; 32]) for deterministic reproducibility.
+    - To seed SmallRng: `SmallRng::from_seed(challenge.seed)`
+    - Avoid non-deterministic randomness.
+
+    ═══════════════════════════════════════════════════════════════════════════════
+    SECTION 8: HYPERPARAMETERS (OPTIONAL)
+    ═══════════════════════════════════════════════════════════════════════════════
+
+    You may define a single Hyperparameters struct.
+    - Must derive Serialize and Deserialize.
+    - Parse from `_hyperparameters` at block start.
+    - Do NOT define multiple hyperparameter structs.
+
+    Example:
+    Step 1 - Define: #[derive(Serialize, Deserialize)] pub struct Hyperparameters { pub max_iterations: usize, pub temperature: f64 }
+    Step 2 - Parse: let hyperparameters = match _hyperparameters { Some(params) => serde_json::from_value::<Hyperparameters>(Value::Object(params.clone())).map_err(|e| anyhow!("...", e))?, None => Hyperparameters { max_iterations: 100, temperature: 0.95 } };
+    Step 3 - Use: for _ in 0..hyperparameters.max_iterations { ... }
+
+    ═══════════════════════════════════════════════════════════════════════════════
+    SECTION 9: META-OBJECTIVE
+    ═══════════════════════════════════════════════════════════════════════════════
+
+    This is an evolutionary search environment.
+    Write code that is:
+
+    - Modular: separate construction, refinement, search, and perturbation
+    - Mutatable: parameterize key decisions so evolution can tune them
+    - Robust: handle all budget fractions (0.025 to 0.75) and instance sizes
+    - Adaptive: detect instance characteristics and adjust strategy accordingly
+    - Not overfitted to a single scenario
+
+    Prioritize:
+      1. Feasibility (never violate weight constraint)
+      2. Solution quality (maximize interaction value)
+      3. Stability (consistent performance across instances)
+      4. Runtime efficiency (leave headroom for more iterations)
+
+    Output ONLY valid Rust source code.
 
   num_top_programs: 3
   num_diverse_programs: 2

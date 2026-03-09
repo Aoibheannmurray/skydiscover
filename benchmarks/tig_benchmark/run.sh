@@ -14,24 +14,28 @@ set -e
 # --- Parse command line arguments ---
 CHALLENGE="${1:-knapsack}"
 RESUME_FROM_CHECKPOINT="${2:-}"
-# Map TIG challenge name to challenge subdirectory
+
+# Map user-facing challenge name to subdir and tig-challenges names
 case "${CHALLENGE}" in
-  knapsack)           CHALLENGE_SUBDIR="quadratic_knapsack" ;;
-  satisfiability)     CHALLENGE_SUBDIR="boolean_satisfiability" ;;
-  vehicle_routing)    CHALLENGE_SUBDIR="vehicle_routing" ;;
-  job_scheduling)     CHALLENGE_SUBDIR="job_shop_scheduling" ;;
-  *)                  CHALLENGE_SUBDIR="${CHALLENGE}" ;;
+  knapsack)           CHALLENGE_SUBDIR="quadratic_knapsack";    TIG_CHALLENGE="knapsack";        TIG_TRACK="n_items=1000,budget=25" ;;
+  satisfiability)     CHALLENGE_SUBDIR="boolean_satisfiability"; TIG_CHALLENGE="satisfiability";  TIG_TRACK="n_vars=500,ratio=4200" ;;
+  vehicle_routing)    CHALLENGE_SUBDIR="vehicle_routing";        TIG_CHALLENGE="vehicle_routing"; TIG_TRACK="n_nodes=600" ;;
+  job_scheduling)     CHALLENGE_SUBDIR="job_shop_scheduling";    TIG_CHALLENGE="job_scheduling";  TIG_TRACK="n=50,s=flow_shop" ;;
+  *)                  CHALLENGE_SUBDIR="${CHALLENGE}";            TIG_CHALLENGE="${CHALLENGE}";    TIG_TRACK="" ;;
 esac
 
 # Configuration
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BENCHMARK_ROOT="${SCRIPT_DIR}"
 SKYDISCOVER_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_PARENT="$(cd "${SKYDISCOVER_ROOT}/.." && pwd)"
+TIG_CHALLENGES_DIR="${REPO_PARENT}/tig-challenges"
+NUM_INSTANCES=50
 
 echo "=== SkyDiscover TIG Benchmark ==="
 echo "Challenge: ${CHALLENGE} (${CHALLENGE_SUBDIR})"
+echo "TIG challenge: ${TIG_CHALLENGE}, track: ${TIG_TRACK}"
 echo "Benchmark root: ${BENCHMARK_ROOT}"
-echo "SkyDiscover root: ${SKYDISCOVER_ROOT}"
 
 # --- Step 1: Check skydiscover is installed ---
 if ! python3 -c "import skydiscover" 2>/dev/null; then
@@ -57,13 +61,46 @@ echo ""
 echo ">>> API Configuration:"
 echo "    OPENAI_API_KEY: ${OPENAI_API_KEY:0:10}... (truncated)"
 
-# --- Step 3: Initialize the challenge ---
+# --- Step 3: Clone tig-challenges if not present ---
+# Cloned as a sibling repo alongside skydiscover at: ${REPO_PARENT}/tig-challenges
 echo ""
-echo ">>> Initializing ${CHALLENGE} challenge..."
-cd "${BENCHMARK_ROOT}"
-# python3 tig.py init_challenge "${CHALLENGE}" --force
+if [ ! -d "${TIG_CHALLENGES_DIR}" ]; then
+    echo ">>> Cloning tig-challenges as sibling repo at ${TIG_CHALLENGES_DIR}..."
+    git clone --depth=1 https://github.com/tig-foundation/tig-challenges.git "${TIG_CHALLENGES_DIR}"
+else
+    echo ">>> tig-challenges already present at ${TIG_CHALLENGES_DIR}"
+fi
 
-# --- Step 4: Run skydiscover ---
+# --- Step 4: Build tig_evaluator (needed for all challenges) ---
+echo ""
+if [ ! -f "${TIG_CHALLENGES_DIR}/target/release/tig_evaluator" ]; then
+    echo ">>> Building tig_evaluator..."
+    (cd "${TIG_CHALLENGES_DIR}" && cargo build -r --bin tig_evaluator --features evaluator)
+else
+    echo ">>> tig_evaluator already built"
+fi
+
+# --- Step 5: Generate datasets for the challenge ---
+if [ -n "${TIG_TRACK}" ]; then
+    DATASET_DIR="${TIG_CHALLENGES_DIR}/datasets/${TIG_CHALLENGE}/train/${TIG_TRACK}"
+    echo ""
+    if [ ! -d "${DATASET_DIR}" ] || [ -z "$(ls -A "${DATASET_DIR}" 2>/dev/null)" ]; then
+        echo ">>> Building tig_generator..."
+        (cd "${TIG_CHALLENGES_DIR}" && cargo build -r --bin tig_generator --features generator)
+        echo ">>> Generating ${NUM_INSTANCES} instances for ${TIG_CHALLENGE}/${TIG_TRACK}..."
+        (cd "${TIG_CHALLENGES_DIR}" && ./target/release/tig_generator \
+            "${TIG_CHALLENGE}" \
+            "${TIG_TRACK}" \
+            --seed train \
+            -n "${NUM_INSTANCES}" \
+            -o "datasets/${TIG_CHALLENGE}/train/${TIG_TRACK}")
+        echo ">>> Datasets generated at ${DATASET_DIR}"
+    else
+        echo ">>> Datasets already exist at ${DATASET_DIR}"
+    fi
+fi
+
+# --- Step 6: Run skydiscover ---
 echo ""
 echo ">>> Running skydiscover for ${CHALLENGE}..."
 
@@ -87,6 +124,7 @@ if [ -n "${RESUME_FROM_CHECKPOINT}" ]; then
     fi
 fi
 
+cd "${BENCHMARK_ROOT}"
 skydiscover-run \
     "challenges/${CHALLENGE_SUBDIR}/initial_program.rs" \
     "challenges/${CHALLENGE_SUBDIR}/evaluator.py" \

@@ -1,5 +1,5 @@
 // DO NOT CHANGE THESE IMPORTS
-use crate::challenge::{Challenge, Solution};
+use super::*;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
