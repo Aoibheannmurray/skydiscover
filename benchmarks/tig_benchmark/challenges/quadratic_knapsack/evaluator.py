@@ -1,280 +1,314 @@
 import os
 import subprocess
-import math
+import tempfile
 import logging
-from typing import List, Dict
+from typing import List, Dict, Tuple, Optional
 import sys
 
 _EXAMPLE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 sys.path.insert(0, _EXAMPLE_ROOT)
-from tig import build_algorithm, run_test
 from skydiscover.evaluation.evaluation_result import EvaluationResult
 
 logger = logging.getLogger("benchmarks.tig_benchmark.quadratic_knapsack.evaluator")
 
-NUM_SEEDS = 50
-TRACK_ID = "n_items=1000,budget=25"
+NUM_SEEDS = 95
+TRACK_ID = "n_items=1000,budget=10"
 TIMEOUT = 30
+BUILD_TIMEOUT = 100
+
+CASCADE_STAGE2_SEEDS = 20
+CASCADE_STAGE3_SEEDS = NUM_SEEDS
+CASCADE_STAGE2_SCORE_THRESHOLD = 0.0
+
+FAILURE_SCORE = -1_000_000.0
+
+_stage_cache: Dict = {}
 
 
-def performance_scale(x: float, max_btb: float) -> float:
-    if max_btb <= 0:
-        return 0.0
-
-    numerator = math.exp(3000.0 * x) - 1.0
-    denominator = math.exp(3000.0 * max_btb) - 1.0
-
-    if denominator == 0.0:
-        return 0.0
-
-    return max(0.0, min(numerator / denominator, 1.0))
-
-
-def calculate_scores(qualities: List[float], times: List[float], memories: List[float]) -> Dict[str, float]:
-    MAX_BTB = 0.5
-    avg_btb = sum(qualities) / len(qualities)
-    if avg_btb < 0:
-        performance_score = (0.85 + float(avg_btb)) / 10.0
-    else:
-        performance_score = 0.085 + avg_btb/MAX_BTB
-
-    eval_time = sum(times)
-    avg_time = eval_time / len(times) if times else 0.0
-
-    if eval_time > 0:
-        speed_score = max(0.0, min(1.0, 0.1 * math.log10(1500.0 / eval_time)))
-    else:
-        speed_score = 1.0
-    memory = sum(memories)
-    combined_score = (performance_score + 0.0*speed_score)
-
-    return {
-        "avg_btb": float(avg_btb),
-        "combined_score": float(combined_score),
-        "performance_score": float(performance_score),
-        "eval_time": float(eval_time),
-        "avg_time": float(avg_time),
-        "speed_score": float(speed_score),
-        "memory": float(memory),
-    }
-
-
-def _evaluate(program_path: str) -> EvaluationResult:
+def build_algorithm_code(program_path: str, tig_evolve_dir: str) -> Tuple[bool, str]:
     abs_program_path = os.path.abspath(program_path)
-    program_dir = os.path.dirname(abs_program_path)
 
-    tig_evolve_dir = _EXAMPLE_ROOT
+    with open(abs_program_path, "r") as src:
+        content = src.read()
 
-    original_dir = os.getcwd()
-    os.chdir(tig_evolve_dir)
-
-    build_output = ""
+    algo_path = os.path.join(tig_evolve_dir, "algo-runner/src/algorithm/mod.rs")
+    with open(algo_path, "w") as f:
+        f.write(content)
 
     try:
-        with open(abs_program_path, "r") as src:
-            content = src.read()
-        algo_path = os.path.join(tig_evolve_dir, "algo-runner/src/algorithm/mod.rs")
-        with open(algo_path, "w") as f:
-            f.write(content)
+        result = subprocess.run(
+            ["cargo", "build", "--release"],
+            cwd=os.path.join(tig_evolve_dir, "algo-runner"),
+            capture_output=True,
+            text=True,
+            timeout=BUILD_TIMEOUT,
+        )
+        return (result.returncode == 0, result.stderr)
+    except subprocess.TimeoutExpired:
+        return (False, f"Build timeout ({BUILD_TIMEOUT}s exceeded)")
+    except Exception as e:
+        return (False, str(e))
 
-        complexity = len(content) / 10000.0
+
+def run_seed(seed: int, runner_dir: str) -> Tuple[Optional[float], Optional[float]]:
+    """Run a single seed and return (quality, time_seconds).
+
+    If the algorithm exceeds TIMEOUT but called save_solution before timing out,
+    the saved solution is evaluated and the full TIMEOUT is recorded as the elapsed time.
+    """
+    with tempfile.NamedTemporaryFile(suffix=".solution") as solution_file:
+        solve_cmd = [
+            "target/release/algo-runner",
+            "solve",
+            TRACK_ID,
+            str(seed),
+            solution_file.name,
+        ]
+
+        elapsed: Optional[float] = None
 
         try:
             result = subprocess.run(
-                ["cargo", "build", "--release"],
-                cwd=os.path.join(tig_evolve_dir, "algo-runner"),
+                solve_cmd,
                 capture_output=True,
                 text=True,
                 timeout=TIMEOUT,
+                cwd=runner_dir,
             )
-            build_output = result.stdout
-            if result.returncode != 0:
-                os.chdir(original_dir)
-                return EvaluationResult(
-                    metrics={
-                        "score": 0.0,
-                        "combined_score": 0.0,
-                        "compile_success": 0.0,
-                        "avg_btb": 0.0,
-                        "performance_score": 0.0,
-                        "eval_time": 0.0,
-                        "avg_time": 0.0,
-                        "speed_score": 0.0,
-                        "memory": 0.0,
-                        "success_rate": 0.0,
-                        "complexity": complexity,
-                    },
-                    artifacts={
-                        "error": "Compilation failed",
-                        "stage": "compilation",
-                        "stderr": result.stderr,
-                        "stdout": result.stdout,
-                    },
-                )
+            for line in result.stdout.strip().split("\n"):
+                if line.startswith("Time:"):
+                    elapsed = float(line.split(":")[1].strip())
         except subprocess.TimeoutExpired:
-            os.chdir(original_dir)
-            return EvaluationResult(
-                metrics={
-                    "score": 0.0,
-                    "combined_score": 0.0,
-                    "compile_success": 0.0,
-                    "avg_btb": 0.0,
-                    "performance_score": 0.0,
-                    "eval_time": 0.0,
-                    "avg_time": 0.0,
-                    "speed_score": 0.0,
-                    "memory": 0.0,
-                    "success_rate": 0.0,
-                    "complexity": complexity,
-                },
-                artifacts={
-                    "error": f"Build timeout ({TIMEOUT}s exceeded)",
-                    "stage": "compilation",
-                },
+            elapsed = float(TIMEOUT)
+
+        # If no solution file was written, this seed produced nothing.
+        try:
+            if os.path.getsize(solution_file.name) == 0:
+                return None, None
+        except OSError:
+            return None, None
+
+        # Evaluate whatever solution was saved (partial or complete).
+        eval_cmd = [
+            "target/release/algo-runner",
+            "eval",
+            TRACK_ID,
+            str(seed),
+            solution_file.name,
+        ]
+        try:
+            eval_result = subprocess.run(
+                eval_cmd,
+                capture_output=True,
+                text=True,
+                timeout=TIMEOUT,
+                cwd=runner_dir,
             )
+            if eval_result.returncode != 0:
+                return None, None
+            for line in eval_result.stdout.strip().split("\n"):
+                if line.startswith("Quality:"):
+                    quality = float(line.split(":")[1].strip()) / 1_000_000.0
+                    return quality, elapsed
+        except Exception as e:
+            logger.warning(f"Seed {seed} eval failed: {e}")
+            return None, None
 
-        qualities = []
-        times = []
-        memories = []
-        successful_runs = 0
-        total_runs = NUM_SEEDS
+    return None, None
 
-        for seed in range(NUM_SEEDS):
-            try:
-                quality, time_seconds, memory = run_test(TRACK_ID, seed, timeout=TIMEOUT)
-                if quality is not None and time_seconds is not None and memory is not None:
-                    qualities.append(float(quality) / 1000000.0)
-                    times.append(float(time_seconds))
-                    memories.append(float(memory))
-                    successful_runs += 1
-            except subprocess.TimeoutExpired:
-                logger.warning(f"Seed {seed} timed out")
-                continue
-            except Exception as e:
-                logger.warning(f"Seed {seed} failed: {e}")
-                continue
 
-        if program_dir in sys.path:
-            sys.path.remove(program_dir)
+def run_seeds_batch(
+    num_seeds: int,
+    start_seed: int = 0,
+) -> Tuple[List[float], List[float], int]:
+    runner_dir = os.path.join(os.getcwd(), "algo-runner")
+    qualities = []
+    times = []
+    successful_runs = 0
 
+    for seed in range(start_seed, start_seed + num_seeds):
+        quality, elapsed = run_seed(seed, runner_dir)
+        if quality is not None and elapsed is not None:
+            qualities.append(quality)
+            times.append(elapsed)
+            successful_runs += 1
+        else:
+            logger.warning(f"Seed {seed} produced no solution")
+
+    return qualities, times, successful_runs
+
+
+def _make_failure_result(compile_failure: bool, success_failure: bool, stderr: str = "") -> EvaluationResult:
+    return EvaluationResult(
+        metrics={
+            "combined_score": FAILURE_SCORE,
+            "time_percentage": 0.0,
+            "program_successfully_compiles": 0.0 if compile_failure else 1.0,
+            "produces_valid_solutions": 0.0 if success_failure else 1.0,
+        },
+        artifacts={"stderr": stderr} if stderr else {},
+    )
+
+
+def _make_result(qualities: List[float], times: List[float], successful_runs: int, total_runs: int) -> EvaluationResult:
+    all_valid = successful_runs == total_runs
+
+    if not qualities:
+        return _make_failure_result(compile_failure=False, success_failure=True)
+
+    avg_btb = sum(qualities) / len(qualities)
+    time_percentage = (sum(times) / len(times) / TIMEOUT) * 100.0
+
+    logger.info(
+        f"Evaluation complete: score={avg_btb:.6f}, "
+        f"time_percentage={time_percentage:.1f}%, all_valid={all_valid}"
+    )
+
+    return EvaluationResult(
+        metrics={
+            "combined_score": float(avg_btb),
+            "time_percentage": float(time_percentage),
+            "program_successfully_compiles": 1.0,
+            "produces_valid_solutions": 1.0 if all_valid else 0.0,
+        },
+    )
+
+
+def _run_additional_seeds(start_seed: int, count: int) -> None:
+    tig_evolve_dir = _stage_cache["tig_evolve_dir"]
+    original_dir = os.getcwd()
+    os.chdir(tig_evolve_dir)
+    try:
+        q, t, s = run_seeds_batch(count, start_seed=start_seed)
+        _stage_cache["qualities"].extend(q)
+        _stage_cache["times"].extend(t)
+        _stage_cache["successful_runs"] += s
+        _stage_cache["total_runs"] += count
+    finally:
         os.chdir(original_dir)
 
-        success_rate = successful_runs / total_runs if total_runs > 0 else 0.0
 
-        if not qualities:
-            return EvaluationResult(
-                metrics={
-                    "score": 0.0,
-                    "combined_score": 0.0,
-                    "compile_success": 1.0,
-                    "avg_btb": 0.0,
-                    "performance_score": 0.0,
-                    "eval_time": 0.0,
-                    "avg_time": 0.0,
-                    "speed_score": 0.0,
-                    "memory": 0.0,
-                    "success_rate": 0.0,
-                    "complexity": complexity,
-                },
-                artifacts={
-                    "error": "No successful evaluations",
-                    "stage": "runtime",
-                    "successful_runs": 0,
-                    "total_runs": total_runs,
-                    "build_output": build_output,
-                },
-            )
+def evaluate_stage1(program_path: str) -> EvaluationResult:
+    _stage_cache.clear()
 
-        scores = calculate_scores(qualities, times, memories)
+    tig_evolve_dir = _EXAMPLE_ROOT
+    original_dir = os.getcwd()
+    os.chdir(tig_evolve_dir)
 
-        overall_score = scores["combined_score"] * success_rate
+    try:
+        build_success, build_stderr = build_algorithm_code(program_path, tig_evolve_dir)
 
-        return EvaluationResult(
-            metrics={
-                "score": float(overall_score),
-                "combined_score": float(scores["combined_score"]),
-                "compile_success": 1.0,
-                "avg_btb": float(scores["avg_btb"]),
-                "performance_score": float(scores["performance_score"]),
-                "eval_time": float(scores["eval_time"]),
-                "avg_time": float(scores["avg_time"]),
-                "speed_score": float(scores["speed_score"]),
-                "memory": float(scores["memory"]),
-                "success_rate": float(success_rate),
-                "complexity": float(complexity),
-            },
-            artifacts={
-                "btb_values": qualities,
-                "successful_runs": successful_runs,
-                "total_runs": total_runs,
-                "build_output": build_output,
-            },
-        )
-    except subprocess.TimeoutExpired:
+        _stage_cache.update({
+            "tig_evolve_dir": tig_evolve_dir,
+            "qualities": [],
+            "times": [],
+            "successful_runs": 0,
+            "total_runs": 0,
+        })
+
+        if not build_success:
+            logger.info("Stage 1 (compile): FAILED")
+            return _make_failure_result(compile_failure=True, success_failure=False, stderr=build_stderr)
+    finally:
         os.chdir(original_dir)
-        return EvaluationResult(
-            metrics={
-                "score": 0.0,
-                "combined_score": 0.0,
-                "compile_success": 0.0,
-                "avg_btb": 0.0,
-                "performance_score": 0.0,
-                "eval_time": 0.0,
-                "avg_time": 0.0,
-                "speed_score": 0.0,
-                "memory": 0.0,
-                "success_rate": 0.0,
-                "complexity": 0.0,
-            },
-            artifacts={
-                "error": "Timeout during evaluation",
-                "stage": "evaluation",
-            },
+
+    logger.info("Stage 1 (compile): SUCCESS")
+    return EvaluationResult(
+        metrics={
+            "combined_score": 0.001,
+            "time_percentage": 0.0,
+            "program_successfully_compiles": 1.0,
+            "produces_valid_solutions": 1.0,
+        },
+    )
+
+
+def evaluate_stage2(program_path: str) -> EvaluationResult:
+    """Run quick seeds to check for valid solutions, then run all remaining seeds.
+
+    Returns FAILURE_SCORE immediately if any quick seed fails to produce a solution.
+    Returns early if quick score is below threshold.
+    Otherwise continues to run all seeds and returns the final score.
+    """
+    if not _stage_cache:
+        return evaluate(program_path)
+
+    # Quick check: run a small batch and verify all produce valid solutions.
+    _run_additional_seeds(0, CASCADE_STAGE2_SEEDS)
+    quick_successful = _stage_cache["successful_runs"]
+    quick_total = _stage_cache["total_runs"]
+
+    if quick_successful < quick_total:
+        logger.info(f"Stage 2 (quick check): {quick_successful}/{quick_total} seeds valid — stopping")
+        return _make_failure_result(compile_failure=False, success_failure=True)
+
+    # Early stop: if stage 2 score is below threshold, don't proceed to full run.
+    quick_avg = sum(_stage_cache["qualities"]) / len(_stage_cache["qualities"]) if _stage_cache["qualities"] else 0.0
+    if quick_avg < CASCADE_STAGE2_SCORE_THRESHOLD:
+        logger.info(f"Stage 2 (quick check): score {quick_avg:.6f} below threshold {CASCADE_STAGE2_SCORE_THRESHOLD} — stopping")
+        return _make_result(
+            _stage_cache["qualities"],
+            _stage_cache["times"],
+            _stage_cache["successful_runs"],
+            _stage_cache["total_runs"],
         )
-    except Exception as e:
-        os.chdir(original_dir)
-        return EvaluationResult(
-            metrics={
-                "score": 0.0,
-                "combined_score": 0.0,
-                "compile_success": 0.0,
-                "avg_btb": 0.0,
-                "performance_score": 0.0,
-                "eval_time": 0.0,
-                "avg_time": 0.0,
-                "speed_score": 0.0,
-                "memory": 0.0,
-                "success_rate": 0.0,
-                "complexity": 0.0,
-            },
-            artifacts={
-                "error": str(e),
-                "type": "evaluation_error",
-            },
-        )
+
+    logger.info(f"Stage 2 (quick check): {quick_successful}/{quick_total} seeds valid, score {quick_avg:.6f} — proceeding to full run")
+
+    # All quick seeds passed — run remaining seeds for the full score.
+    already_run = _stage_cache["total_runs"]
+    seeds_to_run = CASCADE_STAGE3_SEEDS - already_run
+    if seeds_to_run > 0:
+        _run_additional_seeds(already_run, seeds_to_run)
+
+    logger.info(f"Stage 2 (full run): {_stage_cache['successful_runs']}/{_stage_cache['total_runs']} seeds complete")
+
+    return _make_result(
+        _stage_cache["qualities"],
+        _stage_cache["times"],
+        _stage_cache["successful_runs"],
+        _stage_cache["total_runs"],
+    )
 
 
 def evaluate(program_path: str) -> EvaluationResult:
-    result = _evaluate(program_path)
+    tig_evolve_dir = _EXAMPLE_ROOT
+    original_dir = os.getcwd()
+    os.chdir(tig_evolve_dir)
 
-    if "error" in result.artifacts:
-        logger.error(f"Error evaluating program: {result.artifacts['error']}")
-        if "stderr" in result.artifacts:
-            logger.error(f"Stderr: {result.artifacts['stderr']}")
-        if "stdout" in result.artifacts:
-            logger.error(f"Stdout: {result.artifacts['stdout']}")
+    try:
+        build_success, build_stderr = build_algorithm_code(program_path, tig_evolve_dir)
 
-    return result
+        if not build_success:
+            return _make_failure_result(compile_failure=True, success_failure=False, stderr=build_stderr)
+
+        qualities, times, successful_runs = run_seeds_batch(NUM_SEEDS)
+
+        return _make_result(qualities, times, successful_runs, NUM_SEEDS)
+
+    except Exception as e:
+        logger.exception(f"Unexpected error during evaluation: {e}")
+        return _make_failure_result(compile_failure=True, success_failure=False, stderr=str(e))
+    finally:
+        os.chdir(original_dir)
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+
     if len(sys.argv) > 1:
         result = evaluate(sys.argv[1])
-        print(f"Score: {result.metrics['score']:.6f}")
-        print(f"Combined Score: {result.metrics['combined_score']:.6f}")
-        print(f"Avg BTB: {result.metrics['avg_btb']:.6f}")
-        print(f"Performance: {result.metrics['performance_score']:.6f}")
-        print(f"Success Rate: {result.metrics['success_rate']:.2%}")
-        print(f"Compile Success: {result.metrics['compile_success']}")
-        if "error" in result.artifacts:
-            print(f"Error: {result.artifacts['error']}")
+
+        print("\n" + "="*60)
+        print("EVALUATION RESULTS")
+        print("="*60)
+        print(f"Score (avg BTB):   {result.metrics['combined_score']:.6f}")
+        print(f"Time Used:         {result.metrics['time_percentage']:.1f}%")
+        print(f"Compiles:          {bool(result.metrics['program_successfully_compiles'])}")
+        print(f"Valid Solutions:   {bool(result.metrics['produces_valid_solutions'])}")
+        print("="*60)
+
+        if "stderr" in result.artifacts:
+            print(f"\nStderr: {result.artifacts['stderr'][:500]}...")
+    else:
+        print("Usage: python evaluator.py <path_to_algorithm.rs>")

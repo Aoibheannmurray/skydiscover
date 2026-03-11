@@ -16,7 +16,7 @@
 #   and fill in the system_message with your problem description.
 
 # General settings
-max_iterations: 100
+max_iterations: 30
 checkpoint_interval: 5
 log_level: "INFO"
 random_seed: 42

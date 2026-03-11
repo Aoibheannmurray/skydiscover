@@ -1,1 +1,1 @@
-pub mod dispatching_rules;
+pub mod tabu_search;

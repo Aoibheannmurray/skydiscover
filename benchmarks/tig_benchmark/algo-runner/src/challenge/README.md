@@ -1,77 +1,70 @@
-# Job Scheduling
+# Knapsack Problem
 
-The Job Scheduling challenge is based on [Flexible Job Shop (FJSP)](https://en.wikipedia.org/wiki/Flexible_job_shop_scheduling): given a set of jobs, each assigned to a product with a fixed sequence of operations, schedule all operations on eligible machines to minimize the **makespan** (the maximum completion time across all jobs). Each operation can run on a subset of machines, and each eligible machine has its own processing time for that operation.
+The quadratic knapsack problem is one of the most popular variants of the single knapsack problem, with applications in many optimization contexts. The aim is to select items to maximize the value of the knapsack while satisfying a weight constraint. Pairs of items also have positive interaction values, contributing to the total value within the knapsack.
+
 
 ## Challenge Overview
 
-For our challenge, we use flexible job-shop instances with configurable difficulty. Parameters that affect difficulty include:
+For our challenge, we use a version of the quadratic knapsack problem with configurable difficulty, framed as **team formation**. Each "item" is a **participant**; you select a subset of participants (a team) subject to a weight (budget) constraint. Value comes from how well participants work together, based on shared projects.
 
-- **Number of jobs** and **number of machines** – larger instances increase the search space.
-- **Machine flexibility** – how many machines are eligible per operation (JSSP-style vs FJSP-style).
-- **Product variety** – one shared route vs multiple products with different operation sequences.
-- **Routing structure** – strict sequential order vs mixed or random operation order per product.
+- Parameter 1: $num\textunderscore{ }items$ is the number of participants (items) from which you select a subset.
+- Parameter 2: quality target (see Our Challenge).
 
-**Constraints.** A valid solution must satisfy:
+The larger $num\textunderscore{ }items$, the larger the search space. The generation method is as follows (see the challenge code for full detail):
 
-- `job_schedule.len()` equals `num_jobs`; each job has one entry.
-- Each job’s schedule length matches its product’s number of operations.
-- Each `(machine_id, start_time)` uses an eligible machine for that operation.
-- Operations for a job are sequential: each start time ≥ previous operation’s finish time.
-- No machine processes overlapping operations.
+- **Participants and projects:** There is a large pool of projects. Each participant is assigned a set of projects (cardinality and assignment follow a lognormal-based process so that participants often share projects with others in the same "region" of the project space).
+- **Weights:** Each participant has an integer weight in $[1, 10]$, chosen uniformly at random. The knapsack capacity (max weight) is a percentage of the total weight of all participants.
+- **Individual values:** $v_i = 0$ for all $i$ (no linear term).
+- **Interaction values:** For $i \neq j$, $V_{ij}$ is based on participants $i$ and $j$ being in the same projects: it is the **Jaccard similarity** of their project sets (intersection size / union size), scaled to an integer (e.g. multiplied by 1000). If they share no projects or the union is empty, $V_{ij} = 0$. The matrix is symmetric: $V_{ij} = V_{ji}$.
 
-**Objective.** The goal is to minimize makespan (last finish time of all jobs)
+The total value of a knapsack (team) is the sum of individual values plus the sum of interaction values for every pair in the selection:
 
-## Example
+$$
+V_{knapsack} = \sum_{i \in knapsack}{v_i} + \sum_{(i,j)\in knapsack,\, i < j}{V_{ij}}
+$$
 
-Consider an instance with 4 jobs, 3 machines, 3 operation types, and 2 products. Product 0 uses op0 and op1; product 1 uses op1 and op2. Op0 can run on machines 0 and 1; op1 on 0, 1, 2; op2 only on machine 2.
+A valid solution must use unique participant indices and have total weight at most the given capacity.
 
-```
-num_jobs = 4
-num_machines = 3
-num_operations = 3   # three operation types: op0, op1, op2
-jobs_per_product = [2, 2]   # jobs 0–1 are product 0, jobs 2–3 are product 1
 
-# product_processing_times[product][op] = map: machine_id -> processing_time
-# Product 0: op0, op1.  Product 1: op1, op2.
-# op0: machines 0,1.  op1: machines 0,1,2.  op2: machine 2 only.
-product_processing_times = [
-    [ {0: 3, 1: 4}, {0: 2, 1: 1, 2: 3} ],   # product 0: Op0, Op1
-    [ {0: 2, 1: 1, 2: 3}, {2: 4} ],         # product 1: Op1, Op2
-]
-```
+# Example
 
-A feasible solution:
+Consider an example of a challenge instance with `num_items=4`:
 
 ```
-job_schedule = [
-    [(0, 0), (1, 4)],   # Job 0 (product 0): Op0 on machine 0, Op1 on machine 1
-    [(1, 0), (0, 4)],   # Job 1 (product 0): Op0 on machine 1, Op1 on machine 0
-    [(2, 0), (2, 3)],   # Job 2 (product 1): Op1 on machine 2, Op2 on machine 2
-    [(1, 5), (2, 7)],   # Job 3 (product 1): Op1 on machine 1, Op2 on machine 2
-]
+weights = [39, 29, 15, 43, 3]
+individual_values = [0, 14, 0, 75, 10]
+interaction_values = [ 0,  0,  0,  0,  5
+                       0,  0, 32,  0, 10
+                       0, 32,  0,  0,  0
+                       0,  0,  0,  0,  0
+                       5, 10,  0,  0,  0 ]
+max_weight = 63
+baseline_value = 100
 ```
 
-Verification:
+Now consider the following selection:
 
-- **Job 0:** Op0 on machine 0 from 0→3, Op1 on machine 1 from 4→5 → completion time 5.
-- **Job 1:** Op0 on machine 1 from 0→4, Op1 on machine 0 from 4→6 → completion time 6.
-- **Job 2:** Op1 on machine 2 from 0→3, Op2 on machine 2 from 3→7 → completion time 7.
-- **Job 3:** Op1 on machine 1 from 5→6, Op2 on machine 2 from 7→11 → completion time 11.
+```
+selected_items =  [2, 3, 4]
+```
 
-No machine has overlapping operations; each job’s operations are sequential. The **makespan** is max(5, 6, 7, 11) = **11**.
+When evaluating this selection, we can confirm that the total weight is less than 63, and the total value is 127:
 
-## Our Challenge
+* Total weight = 15 + 43 + 3 = 61
+* Interaction values = (2,3) + (2,4) + (3,4) = 32 + 10 + 0 = 42
+* Individual values = 0 + 75 + 10 = 85
+* Total value = 42 + 85 = 127
 
-In TIG, your algorithm does not return a solution; it calls `save_solution` as it runs. The **last** saved solution is evaluated. A valid solution must meet all constraints above; invalid solutions are not scored.
+This selection is 27% better than the baseline: 
+```
+better_than_baseline = total_value / baseline_value - 1
+                     = 127 / 100 - 1
+                     = 0.27
+```
 
-The evaluated metric is **quality** (a fixed-point integer with 6 decimal places), comparing your makespan to a greedy dispatching-rule baseline: `quality = 1.0 - make_span / greedy_makespan`
+# Our Challenge 
+In TIG, the baseline value is determined by a two-stage approach. First, items are selected based on their value-to-weight ratio, including interaction values, until the capacity is reached. Then, a tabu-based local search refines the solution by swapping items to improve value while avoiding reversals, with early termination for unpromising swaps.
 
-Higher quality is better. See the challenge code for the precise encoding.
+Your algorithm does not return a solution; it calls `save_solution` as it runs. The **last** saved solution is evaluated. A valid solution must meet the constraints: only **unique** item indices may be selected, and total weight must **not exceed** the knapsack capacity. Invalid solutions are not scored.
 
-**Problem types your solver should handle:**
-
-- **Strict:** Fixed machine assignments (flexibility = 1.0, JSSP-style), single shared route, strict sequential order (flow_structure = 0.0), 20% reentrance, moderate product variety.
-- **Parallel:** Multiple eligible machines per operation (flexibility = 3.0, FJSP-style), single shared route, strict order, 20% reentrance, moderate product variety.
-- **Random:** Fixed machine assignments (flexibility = 1.0), multiple routes with mixed routing (flow_structure = 0.4), no reentrance, high product variety.
-- **Complex:** Multiple eligible machines (flexibility = 3.0), multiple routes with mixed routing (flow_structure = 0.4), 20% reentrance, high product variety.
-- **Chaotic:** Very high machine flexibility (flexibility = 10.0), many routes with full randomization (flow_structure = 1.0), no reentrance, high product variety.
+The evaluated metric is **quality** (a fixed-point integer with 6 decimal places). For knapsack, quality functions as improvement over the baseline: `quality = (total_value / baseline_value) − 1` (expressed in the fixed-point format). Higher quality is better. See the challenge code for the precise definition.

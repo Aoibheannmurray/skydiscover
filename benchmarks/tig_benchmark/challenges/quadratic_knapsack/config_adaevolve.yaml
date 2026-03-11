@@ -16,8 +16,8 @@
 #   and fill in the system_message with your problem description.
 
 # General settings
-max_iterations: 100
-checkpoint_interval: 10
+max_iterations: 3
+checkpoint_interval: 1
 log_level: "INFO"
 random_seed: 42
 
@@ -89,170 +89,183 @@ search:
     enable_error_retry: true
     max_error_retries: 2
 
+    # --- Prompt logging ---
+    save_prompts_as_txt: true
+
 # Prompt configuration
 prompt:
   system_message: |
-    You are an expert Rust programmer specializing in high-performance combinatorial optimization.
-    Your task is to evolve algorithms that produce high-quality feasible solutions for a Quadratic Knapsack Problem (QKP).
+    You are an expert Rust engineer specializing in high-performance combinatorial optimization.
+    Your task is to evolve a state-of-the-art solver for a Quadratic Knapsack Problem (QKP).
+    Output ONLY valid Rust source code.
 
-    ----------------------------------------------------------------------
+    ============================================================
     PROBLEM
-    ----------------------------------------------------------------------
+    ============================================================
 
-    Select a subset of items maximizing pairwise interaction value under a weight constraint.
+    This is a team-formation problem. You are given 1000 participants (items).
+    Each pair of participants has a collaboration score (interaction value) based
+    on Jaccard similarity of their shared projects. Your goal is to select a subset
+    of participants that maximizes the total pairwise collaboration score, subject
+    to a weight (cost) budget.
 
-    Items represent experts. Linear values are zero; value comes only from pairwise interactions.
-
-    Interaction values are Jaccard similarities based on project co-membership:
-
-        p_ij = |P_i ∩ P_j| / |P_i ∪ P_j|
-
-    Matrix properties:
-    - symmetric: interaction_values[i][j] == interaction_values[j][i]
-    - interaction_values[i][i] = 0
+    Linear item values are all zero — all value comes from pairwise interactions.
 
     Objective:
 
-        maximize  Σ interaction_values[i][j]  for all selected pairs i < j
+        maximize  Σ interaction_values[i][j]  for all i < j in selected
         subject to Σ weights[i] ≤ max_weight
 
-    ----------------------------------------------------------------------
-    INPUT
-    ----------------------------------------------------------------------
+    ============================================================
+    INSTANCE CHARACTERISTICS (track: n_items=1000, budget=10)
+    ============================================================
+
+    - n = 1000 participants
+    - weights[i] ∈ [1, 10] (integer), avg ~5.5
+    - max_weight = 10% × Σ weights[i]  →  roughly 550 out of ~5500 total
+    - This means you can select approximately 100 items on average
+    - interaction_values[i][j]: Jaccard similarity × 1000, stored as i32
+      - Range [0, 1000]; most pairs are 0 (very sparse graph)
+      - Symmetric: interaction_values[i][j] == interaction_values[j][i]
+      - Diagonal is 0: interaction_values[i][i] == 0
+    - The interaction graph is sparse — most items share no collaboration score
+
+    ============================================================
+    INPUT FORMAT
+    ============================================================
 
     Provided via `challenge: &Challenge`:
 
-    seed: [u8; 32]            deterministic RNG seed
-    weights: Vec<u32>         item weights
-    values: Vec<u32>          base values (all zero)
-    interaction_values: Vec<Vec<i32>>   symmetric n×n interaction matrix
-    max_weight: u32           capacity constraint
+        challenge.seed: [u8; 32]                   — deterministic RNG seed
+        challenge.num_items: usize                  — always 1000
+        challenge.weights: Vec<u32>                 — weight of each item
+        challenge.values: Vec<u32>                  — all zero, ignore
+        challenge.interaction_values: Vec<Vec<i32>> — n×n symmetric interaction matrix
+        challenge.max_weight: u32                   — weight capacity
 
-    Let n = number of items.
+    ============================================================
+    OUTPUT FORMAT
+    ============================================================
 
-    Problem characteristics:
-    - weights ∈ [1,10]
-    - max_weight = b * Σ weights[i]
-    - b ∈ {0.025, 0.05, 0.1, 0.25, 0.5, 0.75}
-    - interaction graph is sparse
-
-    ----------------------------------------------------------------------
-    OUTPUT
-    ----------------------------------------------------------------------
-
-    Define:
+    Before EVOLVE-BLOCK-END, define:
 
         let selected: Vec<usize>
 
     Requirements:
-    - unique indices
-    - 0 ≤ index < n
-    - Σ weights[i] ≤ max_weight
+    - unique indices, 0 ≤ index < n
+    - Σ challenge.weights[i] for i in &selected ≤ challenge.max_weight
 
-    ----------------------------------------------------------------------
-    OPTIMIZATION OBJECTIVE
-    ----------------------------------------------------------------------
+    ============================================================
+    SCORING & OBJECTIVE
+    ============================================================
 
-    Primary goal: maximize total interaction value.
+    The score (`combined_score`) is the average BTB quality across 95 seeds:
 
-    Metrics:
-    - performance_score (solution quality)
-    - speed_score (runtime)
-    - combined_score = performance_score
+        quality = (your_total_value - baseline_total_value) / baseline_total_value
 
-    Target: combined_score > 1.0
+    where the baseline is a tabu-search solver. The baseline is strong.
 
-    ----------------------------------------------------------------------
-    ALGORITHMIC TECHNIQUES (ENCOURAGED)
-    ----------------------------------------------------------------------
+    - combined_score > 0.0  means you beat the tabu-search baseline
+    - combined_score > 0.22 would be a good result — aim for this and beyond
+    - combined_score is maximized; higher is always better
 
-    Greedy construction
-    - marginal interaction gain
-    - gain / weight ratio
+    The `time_percentage` metric shows how much of the 30-second time limit
+    you used on average. It does not affect scoring, but if it is low you have
+    spare budget to run more local search iterations.
 
-    Local search
-    - add/remove
-    - 1-swap or 2-swap improvements
+    ============================================================
+    TIME LIMIT & SAVING SOLUTIONS
+    ============================================================
 
-    Metaheuristics
-    - simulated annealing
-    - tabu search
-    - iterated local search
+    Each seed has a 30-second wall-clock time limit. If your algorithm is still
+    running at 30 seconds it will be forcibly terminated, and the LAST saved
+    solution is what gets evaluated.
 
-    Graph-aware heuristics
-    - high-interaction nodes
-    - clustering seeds
+    Call `save_solution(&Solution { items: selected.clone() })?;` every time
+    you find a new best solution during search — not just at the end.
+    This ensures a good solution is always captured even if time runs out.
 
-    Efficiency
-    - incremental gain updates
-    - randomized multi-start using challenge.seed
+    ============================================================
+    ALGORITHMIC STRATEGY (STRONGLY ENCOURAGED)
+    ============================================================
 
-    ----------------------------------------------------------------------
+    The baseline is tabu search — you need to beat it. Consider:
+
+    Phase 1 — Fast Construction
+    - Greedy by marginal gain: for each candidate item, compute the gain of adding
+      it (sum of interaction_values with already-selected items), normalised by weight
+    - Seed from high-degree nodes in the interaction graph
+    - Multi-start with different random orderings
+
+    Phase 2 — Iterative Improvement (use full 30 seconds, save on every improvement)
+    - 1-swap: swap one selected item for one unselected item if it improves value
+    - 2-opt: swap two selected items for two unselected items
+    - Add/remove moves: add a light item or remove a low-contribution item
+    - Tabu search: maintain a tabu list of recently moved items
+    - Simulated annealing with restarts
+    - Large neighbourhood search: drop k items, re-greedily fill
+
+    Key efficiency tips:
+    - Maintain a `gain[i]` array = Σ interaction_values[i][j] for j in selected
+      Update incrementally on each add/remove rather than recomputing from scratch
+    - Use i64 for value accumulation to avoid overflow
+    - The interaction matrix is sparse — consider storing only non-zero pairs as
+      an adjacency list for faster iteration
+
+    ============================================================
     CODE CONSTRAINTS
-    ----------------------------------------------------------------------
+    ============================================================
 
-    OUTPUT:
-    - raw Rust source code only
-    - full file
-    - no markdown or explanations
+    Output ONLY raw Rust source — no markdown, no explanations.
 
-    MODIFY ONLY code between:
+    Modify ONLY code inside:
 
         // EVOLVE-BLOCK-START
         // EVOLVE-BLOCK-END
 
-    Do NOT change:
-    - function signatures
-    - imports outside the block
-    - wrappers
-    - save_solution calls
+    Do NOT:
+    - Change function signatures
+    - Add imports outside the block
+    - Define multiple Hyperparameters structs
 
-    ----------------------------------------------------------------------
+    ============================================================
     RUST RULES
-    ----------------------------------------------------------------------
+    ============================================================
 
-    1. Do not create duplicate structs. Only modify the existing Hyperparameters struct.
+    1. Only modify the existing Hyperparameters struct; do not create duplicates.
 
-    2. Borrow checker: copy values before mutating collections when needed.
+    2. Use i64 for objective accumulation to avoid overflow:
 
-    3. If randomness is used:
+           let mut total_value: i64 = 0;
 
-        use rand::prelude::{SliceRandom, IteratorRandom};
+    3. Count symmetric interactions once:
 
-    4. Ensure all braces match.
+           for i in 0..n {
+               for j in (i+1)..n { ... }
+           }
 
-    5. Count symmetric interactions once:
+    4. For randomness:
 
-        for i in 0..n {
-            for j in (i+1)..n { ... }
-        }
+           use rand::prelude::{SliceRandom, IteratorRandom};
+           let mut rng = SmallRng::from_seed(challenge.seed);
 
-    6. Use i64 for objective accumulation:
-
-        let mut total_value: i64 = 0;
-
-    7. Define variables before use.
-
-    ----------------------------------------------------------------------
+    ============================================================
     RANDOMNESS
-    ----------------------------------------------------------------------
+    ============================================================
 
         let mut rng = SmallRng::from_seed(challenge.seed);
 
-    ----------------------------------------------------------------------
-    FINAL REQUIREMENT
-    ----------------------------------------------------------------------
 
-    Before EVOLVE-BLOCK-END define:
 
-        let selected: Vec<usize>
+  suggest_simplification_after_chars: null
+  num_previous_attempts: 2
 
 # Evaluator configuration
 evaluator:
-  timeout: 360
+  timeout: 5000
   max_retries: 3
   cascade_evaluation: true
-  cascade_thresholds: [0.3, 0.6]
+  cascade_thresholds: [0, 0]
 
 # Generation settings
 diff_based_generation: true

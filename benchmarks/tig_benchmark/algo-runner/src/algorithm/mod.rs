@@ -4,515 +4,664 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use rand::{rngs::SmallRng, Rng, SeedableRng};
-use rand::seq::SliceRandom;
-use std::cmp::Ordering;
-use std::collections::HashMap;
-
-
-pub fn help() {
-    // Print help information about your algorithm here. It will be invoked with `help_algorithm` script
-    println!("");
-}
+use rand::prelude::{SliceRandom, IteratorRandom};
 
 pub fn solve_challenge(
     challenge: &Challenge,
     save_solution: &dyn Fn(&Solution) -> Result<()>,
     _hyperparameters: &Option<Map<String, Value>>,
 ) -> Result<()> {
-    // EVOLVE-BLOCK-START    
+    // EVOLVE-BLOCK-START
 
-    
-    const DEFAULT_EFFORT: usize = 6;
-    const WORK_MIN_WEIGHT: f64 = 0.3;
-    
-    fn average_processing_time(operation: &HashMap<usize, u32>) -> f64 {
-        if operation.is_empty() {
-            return 0.0;
-        }
-        let sum: u32 = operation.values().sum();
-        sum as f64 / operation.len() as f64
+    use std::time::{Duration, Instant};
+
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    struct Hyperparameters {
+        // Number of construction restarts (upper bound; time limit may cut earlier)
+        restarts: usize,
+        // Max iterations of local search per restart
+        ls_iterations: usize,
+        // Number of selected items considered as removal candidates (lowest contribution)
+        ls_selected_consider: usize,
+        // Sample size of unselected items per swap evaluation
+        ls_unselected_sample: usize,
+        // LNS: maximum number of worst items to drop (adaptive 3..=lns_drop_k)
+        lns_drop_k: usize,
+        // GRASP: top-k randomized choice during greedy addition
+        grasp_top_k: usize,
+        // Sampled 1-2 swap: number of candidate pairs to test per considered removed item
+        two_add_pair_samples: usize,
     }
-    
-    fn min_processing_time(operation: &HashMap<usize, u32>) -> f64 {
-        operation.values().copied().min().unwrap_or(0) as f64
-    }
-    
-    fn earliest_end_time(
-        time: u32,
-        machine_available_time: &[u32],
-        operation: &HashMap<usize, u32>,
-    ) -> u32 {
-        let mut earliest_end = u32::MAX;
-        for (&machine_id, &proc_time) in operation.iter() {
-            let start = time.max(machine_available_time[machine_id]);
-            let end = start + proc_time;
-            if end < earliest_end {
-                earliest_end = end;
+
+    impl Default for Hyperparameters {
+        fn default() -> Self {
+            Hyperparameters {
+                restarts: 10_000,
+                ls_iterations: 1_000_000,
+                ls_selected_consider: 60,
+                ls_unselected_sample: 400,
+                lns_drop_k: 15,
+                grasp_top_k: 6,
+                two_add_pair_samples: 150,
             }
         }
-        earliest_end
     }
-    
-    #[derive(Clone, Copy)]
-    enum DispatchRule {
-        MostWorkRemaining,
-        MostOpsRemaining,
-        LeastFlexibility,
-        ShortestProcTime,
-        LongestProcTime,
-    }
-    
-    #[derive(Clone, Copy)]
-    struct Candidate {
-        job: usize,
-        priority: f64,
-        machine_end: u32,
-        proc_time: u32,
-        flexibility: usize,
-    }
-    
-    struct ScheduleResult {
-        job_schedule: Vec<Vec<(usize, u32)>>,
-        makespan: u32,
-    }
-    
-    struct RestartResult {
-        makespan: u32,
-        rule: DispatchRule,
-        random_top_k: usize,
-        seed: u64,
-    }
-    
-    fn better_candidate(candidate: &Candidate, best: &Candidate, eps: f64) -> bool {
-        if candidate.priority > best.priority + eps {
-            return true;
-        }
-        if (candidate.priority - best.priority).abs() <= eps {
-            if candidate.machine_end < best.machine_end {
-                return true;
+
+    /// Parse hyperparameters from serde_json::Map; falls back to defaults if missing.
+    fn parse_hyperparameters(map: &Option<Map<String, Value>>) -> Hyperparameters {
+        let mut hp = Hyperparameters::default();
+        if let Some(m) = map {
+            if let Some(v) = m.get("restarts").and_then(|v| v.as_u64()) {
+                hp.restarts = v as usize;
             }
-            if candidate.machine_end == best.machine_end {
-                if candidate.proc_time < best.proc_time {
-                    return true;
-                }
-                if candidate.proc_time == best.proc_time {
-                    if candidate.flexibility < best.flexibility {
-                        return true;
-                    }
-                    if candidate.flexibility == best.flexibility && candidate.job < best.job {
-                        return true;
-                    }
+            if let Some(v) = m.get("ls_iterations").and_then(|v| v.as_u64()) {
+                hp.ls_iterations = v as usize;
+            }
+            if let Some(v) = m.get("ls_selected_consider").and_then(|v| v.as_u64()) {
+                hp.ls_selected_consider = v as usize;
+            }
+            if let Some(v) = m.get("ls_unselected_sample").and_then(|v| v.as_u64()) {
+                hp.ls_unselected_sample = v as usize;
+            }
+            if let Some(v) = m.get("lns_drop_k").and_then(|v| v.as_u64()) {
+                hp.lns_drop_k = v as usize;
+            }
+            if let Some(v) = m.get("grasp_top_k").and_then(|v| v.as_u64()) {
+                hp.grasp_top_k = v as usize;
+            }
+            if let Some(v) = m.get("two_add_pair_samples").and_then(|v| v.as_u64()) {
+                hp.two_add_pair_samples = v as usize;
+            }
+        }
+        hp
+    }
+
+    /// Build sparse adjacency list of positive interactions for quick marginal gain updates.
+    fn build_adjacency(interactions: &Vec<Vec<i32>>) -> Vec<Vec<(usize, i32)>> {
+        let n = interactions.len();
+        let mut adj: Vec<Vec<(usize, i32)>> = vec![Vec::new(); n];
+        for i in 0..n {
+            let row = &interactions[i];
+            for j in 0..n {
+                let v = row[j];
+                if i != j && v > 0 {
+                    adj[i].push((j, v));
                 }
             }
         }
-        false
+        adj
     }
-    
-    fn run_dispatch_rule(
-        challenge: &Challenge,
-        job_products: &[usize],
-        product_work_times: &[Vec<f64>],
-        job_ops_len: &[usize],
-        job_total_work: &[f64],
-        rule: DispatchRule,
-        random_top_k: Option<usize>,
-        rng: Option<&mut SmallRng>,
-    ) -> Result<ScheduleResult> {
-        let num_jobs = challenge.num_jobs;
-        let num_machines = challenge.num_machines;
-    
-        let mut job_next_op_idx = vec![0usize; num_jobs];
-        let mut job_ready_time = vec![0u32; num_jobs];
-        let mut machine_available_time = vec![0u32; num_machines];
-        let mut job_schedule = job_ops_len
-            .iter()
-            .map(|&ops_len| Vec::with_capacity(ops_len))
-            .collect::<Vec<_>>();
-        let mut job_remaining_work = job_total_work.to_vec();
-    
-        let mut remaining_ops = job_ops_len.iter().sum::<usize>();
-        let mut time = 0u32;
-        let eps = 1e-9_f64;
-        let random_top_k = random_top_k.unwrap_or(0);
-        let mut rng = rng;
-        let use_random = random_top_k > 1 && rng.is_some();
-    
-        while remaining_ops > 0 {
-            let mut available_machines = (0..num_machines)
-                .filter(|&m| machine_available_time[m] <= time)
-                .collect::<Vec<usize>>();
-            available_machines.sort_unstable();
-            if use_random {
-                available_machines.shuffle(rng.as_mut().unwrap());
+
+    /// Precompute item "potentials" = sum of all its positive interactions; used for seeding.
+    fn compute_potentials(adj: &Vec<Vec<(usize, i32)>>) -> Vec<i64> {
+        let n = adj.len();
+        let mut pot = vec![0i64; n];
+        for i in 0..n {
+            let mut s: i64 = 0;
+            for &(_, v) in &adj[i] {
+                s += v as i64;
             }
-    
-            let mut scheduled_any = false;
-            for &machine in available_machines.iter() {
-                let mut best_candidate: Option<Candidate> = None;
-    
-                if use_random {
-                    let mut candidates: Vec<Candidate> = Vec::new();
-    
-                    for job in 0..num_jobs {
-                        if job_next_op_idx[job] >= job_ops_len[job] {
-                            continue;
-                        }
-                        if job_ready_time[job] > time {
-                            continue;
-                        }
-    
-                        let product = job_products[job];
-                        let op_idx = job_next_op_idx[job];
-                        let op_times = &challenge.product_processing_times[product][op_idx];
-                        let proc_time = match op_times.get(&machine) {
-                            Some(&value) => value,
-                            None => continue,
-                        };
-    
-                        let earliest_end = earliest_end_time(time, &machine_available_time, op_times);
-                        let machine_end = time.max(machine_available_time[machine]) + proc_time;
-                        if machine_end != earliest_end {
-                            continue;
-                        }
-    
-                        let flexibility = op_times.len();
-                        let priority = match rule {
-                            DispatchRule::MostWorkRemaining => job_remaining_work[job],
-                            DispatchRule::MostOpsRemaining => {
-                                (job_ops_len[job] - job_next_op_idx[job]) as f64
-                            }
-                            DispatchRule::LeastFlexibility => -(flexibility as f64),
-                            DispatchRule::ShortestProcTime => -(proc_time as f64),
-                            DispatchRule::LongestProcTime => proc_time as f64,
-                        };
-    
-                        candidates.push(Candidate {
-                            job,
-                            priority,
-                            machine_end,
-                            proc_time,
-                            flexibility,
-                        });
+            pot[i] = s;
+        }
+        pot
+    }
+
+    /// Incremental state for selection with fast marginal gain maintenance.
+    struct State<'a> {
+        n: usize,
+        selected: Vec<bool>,
+        pos: Vec<usize>, // index in items or usize::MAX if not selected
+        items: Vec<usize>,
+        weight: u32,
+        value: i64,
+        gains: Vec<i64>,
+        weights: &'a [u32],
+        adj: &'a Vec<Vec<(usize, i32)>>,
+        capacity: u32,
+    }
+
+    impl<'a> State<'a> {
+        /// Create an empty feasible state with no items selected.
+        fn new(weights: &'a [u32], adj: &'a Vec<Vec<(usize, i32)>>, capacity: u32) -> Self {
+            let n = weights.len();
+            State {
+                n,
+                selected: vec![false; n],
+                pos: vec![usize::MAX; n],
+                items: Vec::with_capacity(n.min(1024)),
+                weight: 0,
+                value: 0,
+                gains: vec![0i64; n],
+                weights,
+                adj,
+                capacity,
+            }
+        }
+
+        /// Reset to empty selection and clear all counters.
+        fn clear(&mut self) {
+            self.selected.fill(false);
+            self.pos.fill(usize::MAX);
+            self.items.clear();
+            self.weight = 0;
+            self.value = 0;
+            self.gains.fill(0);
+        }
+
+        /// Add an item; increases total value by its current marginal gain and updates neighbor gains.
+        fn add_item(&mut self, i: usize) {
+            debug_assert!(!self.selected[i], "add_item: item already selected");
+            debug_assert!(self.weight + self.weights[i] <= self.capacity, "add_item: capacity exceeded");
+            let delta = self.gains[i];
+            self.value += delta;
+            self.weight += self.weights[i];
+            for &(j, v) in &self.adj[i] {
+                self.gains[j] += v as i64;
+            }
+            self.selected[i] = true;
+            self.pos[i] = self.items.len();
+            self.items.push(i);
+        }
+
+        /// Remove an item; decreases total value by its current contribution and updates neighbor gains.
+        fn remove_item(&mut self, i: usize) {
+            debug_assert!(self.selected[i], "remove_item: item not selected");
+            let delta = self.gains[i];
+            self.value -= delta;
+            self.weight -= self.weights[i];
+            for &(j, v) in &self.adj[i] {
+                self.gains[j] -= v as i64;
+            }
+            self.selected[i] = false;
+            let idx = self.pos[i];
+            debug_assert!(idx != usize::MAX);
+            let last = self.items.pop().unwrap();
+            if idx < self.items.len() {
+                self.items[idx] = last;
+                self.pos[last] = idx;
+            }
+            self.pos[i] = usize::MAX;
+        }
+
+        /// Return an RCL (restricted candidate list) of up to top_k add candidates scored by blended (gain,potential)/weight.
+        fn top_add_candidates(&self, pot: &Vec<i64>, top_k: usize, beta: f64) -> Vec<usize> {
+            let cap_left = self.capacity - self.weight;
+            if cap_left == 0 || top_k == 0 {
+                return Vec::new();
+            }
+            let mut best: Vec<(usize, f64)> = Vec::with_capacity(top_k);
+            for i in 0..self.n {
+                if self.selected[i] {
+                    continue;
+                }
+                let w = self.weights[i];
+                if w > cap_left {
+                    continue;
+                }
+                let gain = self.gains[i] as f64;
+                let score = (beta * gain + (1.0 - beta) * (pot[i] as f64)) / (w as f64);
+                if score <= 0.0 {
+                    continue;
+                }
+                if best.len() < top_k {
+                    best.push((i, score));
+                    // insertion sort for small k
+                    let mut j = best.len();
+                    while j > 1 && best[j - 1].1 > best[j - 2].1 {
+                        best.swap(j - 1, j - 2);
+                        j -= 1;
                     }
-    
-                    if !candidates.is_empty() {
-                        candidates.sort_by(|a, b| {
-                            let ord = b
-                                .priority
-                                .partial_cmp(&a.priority)
-                                .unwrap_or(Ordering::Equal);
-                            if ord != Ordering::Equal {
-                                return ord;
-                            }
-                            let ord = a.machine_end.cmp(&b.machine_end);
-                            if ord != Ordering::Equal {
-                                return ord;
-                            }
-                            let ord = a.proc_time.cmp(&b.proc_time);
-                            if ord != Ordering::Equal {
-                                return ord;
-                            }
-                            let ord = a.flexibility.cmp(&b.flexibility);
-                            if ord != Ordering::Equal {
-                                return ord;
-                            }
-                            a.job.cmp(&b.job)
-                        });
-                        let k = random_top_k.min(candidates.len());
-                        let pick = rng.as_mut().unwrap().gen_range(0..k);
-                        best_candidate = Some(candidates[pick]);
+                } else if score > best.last().unwrap().1 {
+                    best.pop();
+                    best.push((i, score));
+                    let mut j = best.len();
+                    while j > 1 && best[j - 1].1 > best[j - 2].1 {
+                        best.swap(j - 1, j - 2);
+                        j -= 1;
                     }
+                }
+            }
+            best.into_iter().map(|(i, _)| i).collect()
+        }
+
+        /// GRASP-style randomized construction seeded by potential density; then expand by RCL additions.
+        fn construct_grasp<R: Rng>(&mut self, pot: &Vec<i64>, rng: &mut R, grasp_top_k: usize) {
+            self.clear();
+
+            // Choose a seed among top K by potential density
+            let k = (self.n / 10).max(20);
+            let mut order: Vec<usize> = (0..self.n).collect();
+            order.sort_by(|&a, &b| {
+                let da = (pot[a] as f64) / (self.weights[a] as f64);
+                let db = (pot[b] as f64) / (self.weights[b] as f64);
+                db.partial_cmp(&da).unwrap()
+            });
+            let top = &order[..k.min(order.len())];
+            let seed = if !top.is_empty() {
+                top[rng.gen_range(0..top.len())]
+            } else {
+                rng.gen_range(0..self.n)
+            };
+
+            if self.weights[seed] <= self.capacity {
+                self.add_item(seed);
+            } else {
+                return;
+            }
+
+            // Iteratively add using RCL
+            loop {
+                let l = self.items.len();
+                let beta = if l < 3 { 0.1 } else if l < 8 { 0.6 } else { 0.92 };
+                let candidates = self.top_add_candidates(pot, grasp_top_k.max(1), beta);
+                if candidates.is_empty() {
+                    break;
+                }
+                let pick = if candidates.len() == 1 {
+                    candidates[0]
                 } else {
-                    for job in 0..num_jobs {
-                        if job_next_op_idx[job] >= job_ops_len[job] {
-                            continue;
-                        }
-                        if job_ready_time[job] > time {
-                            continue;
-                        }
-    
-                        let product = job_products[job];
-                        let op_idx = job_next_op_idx[job];
-                        let op_times = &challenge.product_processing_times[product][op_idx];
-                        let proc_time = match op_times.get(&machine) {
-                            Some(&value) => value,
-                            None => continue,
-                        };
-    
-                        let earliest_end = earliest_end_time(time, &machine_available_time, op_times);
-                        let machine_end = time.max(machine_available_time[machine]) + proc_time;
-                        if machine_end != earliest_end {
-                            continue;
-                        }
-    
-                        let flexibility = op_times.len();
-                        let priority = match rule {
-                            DispatchRule::MostWorkRemaining => job_remaining_work[job],
-                            DispatchRule::MostOpsRemaining => {
-                                (job_ops_len[job] - job_next_op_idx[job]) as f64
-                            }
-                            DispatchRule::LeastFlexibility => -(flexibility as f64),
-                            DispatchRule::ShortestProcTime => -(proc_time as f64),
-                            DispatchRule::LongestProcTime => proc_time as f64,
-                        };
-    
-                        let candidate = Candidate {
-                            job,
-                            priority,
-                            machine_end,
-                            proc_time,
-                            flexibility,
-                        };
-    
-                        if best_candidate
-                            .as_ref()
-                            .map_or(true, |best| better_candidate(&candidate, best, eps))
-                        {
-                            best_candidate = Some(candidate);
-                        }
-                    }
-                }
-    
-                if let Some(candidate) = best_candidate {
-                    let job = candidate.job;
-                    let product = job_products[job];
-                    let op_idx = job_next_op_idx[job];
-                    let op_times = &challenge.product_processing_times[product][op_idx];
-                    let proc_time = op_times[&machine];
-    
-                    let start_time = time.max(machine_available_time[machine]);
-                    let end_time = start_time + proc_time;
-    
-                    job_schedule[job].push((machine, start_time));
-                    job_next_op_idx[job] += 1;
-                    job_ready_time[job] = end_time;
-                    machine_available_time[machine] = end_time;
-                    job_remaining_work[job] -= product_work_times[product][op_idx];
-                    if job_remaining_work[job] < 0.0 {
-                        job_remaining_work[job] = 0.0;
-                    }
-    
-                    remaining_ops -= 1;
-                    scheduled_any = true;
+                    candidates[rng.gen_range(0..candidates.len())]
+                };
+                let gain = self.gains[pick];
+                if gain > 0 || l < 4 {
+                    self.add_item(pick);
+                } else {
+                    break;
                 }
             }
-    
-            if remaining_ops == 0 {
+        }
+
+        /// Greedy improvement: keep adding any positive marginal gain item by best density until capacity or no improvement.
+        fn greedy_improve_by_add(&mut self) -> bool {
+            let mut improved = false;
+            loop {
+                let cap_left = self.capacity - self.weight;
+                if cap_left == 0 {
+                    break;
+                }
+                let mut best_i = None;
+                let mut best_gain_per_w = 0.0f64;
+                let mut best_gain = 0i64;
+                for i in 0..self.n {
+                    if self.selected[i] {
+                        continue;
+                    }
+                    let w = self.weights[i];
+                    if w > cap_left {
+                        continue;
+                    }
+                    let gain = self.gains[i];
+                    if gain <= 0 {
+                        continue;
+                    }
+                    let dens = (gain as f64) / (w as f64);
+                    if dens > best_gain_per_w {
+                        best_gain_per_w = dens;
+                        best_gain = gain;
+                        best_i = Some(i);
+                    }
+                }
+                if let Some(i) = best_i {
+                    if best_gain > 0 {
+                        self.add_item(i);
+                        improved = true;
+                        continue;
+                    }
+                }
                 break;
             }
-    
-            // Compute next event time (either machine becoming available or job becoming ready)
-            let mut next_time: Option<u32> = None;
-            for &t in machine_available_time.iter() {
-                if t > time {
-                    next_time = Some(next_time.map_or(t, |best| best.min(t)));
+            improved
+        }
+
+        /// Sampled 1-1 swap: try replacing low-contribution selected items with better unselected items.
+        fn one_one_swap_improve<R: Rng>(
+            &mut self,
+            interactions: &Vec<Vec<i32>>,
+            rng: &mut R,
+            ls_selected_consider: usize,
+            ls_unselected_sample: usize,
+        ) -> bool {
+            if self.items.is_empty() {
+                return false;
+            }
+            // Prepare selected contributions
+            let mut selected_with_contr: Vec<(usize, i64, u32)> = self
+                .items
+                .iter()
+                .map(|&a| (a, self.gains[a], self.weights[a]))
+                .collect();
+
+            selected_with_contr.sort_by(|&(_, ca, wa), &(_, cb, wb)| {
+                let da = (ca as f64) / (wa as f64);
+                let db = (cb as f64) / (wb as f64);
+                da.partial_cmp(&db).unwrap()
+            });
+
+            let consider_k = ls_selected_consider.min(selected_with_contr.len());
+            let mut best_delta = 0i64;
+            let mut best_pair: Option<(usize, usize)> = None;
+
+            for &(a, contr_a, wa) in selected_with_contr.iter().take(consider_k) {
+                let cap_after_remove = self.capacity - (self.weight - wa);
+                if cap_after_remove == 0 {
+                    continue;
+                }
+                // Feasible unselected items after removing a
+                let mut feasibles: Vec<usize> = Vec::new();
+                feasibles.reserve(self.n);
+                for i in 0..self.n {
+                    if self.selected[i] {
+                        continue;
+                    }
+                    if self.weights[i] <= cap_after_remove {
+                        feasibles.push(i);
+                    }
+                }
+                if feasibles.is_empty() {
+                    continue;
+                }
+                if feasibles.len() > ls_unselected_sample {
+                    feasibles.shuffle(rng);
+                    feasibles.truncate(ls_unselected_sample);
+                }
+
+                for &b in &feasibles {
+                    let inter_ab = interactions[a][b] as i64;
+                    let delta = -contr_a + (self.gains[b] - inter_ab);
+                    if delta > best_delta {
+                        best_delta = delta;
+                        best_pair = Some((a, b));
+                    }
                 }
             }
-            for job in 0..num_jobs {
-                if job_next_op_idx[job] < job_ops_len[job] && job_ready_time[job] > time {
-                    let t = job_ready_time[job];
-                    next_time = Some(next_time.map_or(t, |best| best.min(t)));
+
+            if let Some((a, b)) = best_pair {
+                if best_delta > 0 {
+                    self.remove_item(a);
+                    self.add_item(b);
+                    return true;
                 }
             }
-    
-            // Advance time to next event
-            time = next_time.ok_or_else(|| {
-                if scheduled_any {
-                    anyhow!("No next event time found while operations remain unscheduled")
-                } else {
-                    anyhow!("No schedulable operations remain; dispatching rules stalled")
+            false
+        }
+
+        /// Sampled 1-2 swap: remove one weak item and try adding two items that collectively fit and improve value.
+        fn one_two_swap_improve<R: Rng>(
+            &mut self,
+            interactions: &Vec<Vec<i32>>,
+            rng: &mut R,
+            ls_selected_consider: usize,
+            pair_samples: usize,
+        ) -> bool {
+            if self.items.len() < 1 {
+                return false;
+            }
+            // Prepare worst contributors
+            let mut selected_with_contr: Vec<(usize, i64, u32)> = self
+                .items
+                .iter()
+                .map(|&a| (a, self.gains[a], self.weights[a]))
+                .collect();
+            selected_with_contr.sort_by(|&(_, ca, wa), &(_, cb, wb)| {
+                let da = (ca as f64) / (wa as f64);
+                let db = (cb as f64) / (wb as f64);
+                da.partial_cmp(&db).unwrap()
+            });
+            let consider_k = ls_selected_consider.min(selected_with_contr.len());
+
+            for &(a, contr_a, wa) in selected_with_contr.iter().take(consider_k) {
+                let cap_after_remove = self.capacity - (self.weight - wa);
+                if cap_after_remove < 2 {
+                    continue;
                 }
+                // Build a pool biased by gain density
+                let mut pool: Vec<usize> = Vec::new();
+                for i in 0..self.n {
+                    if self.selected[i] {
+                        continue;
+                    }
+                    if self.weights[i] < cap_after_remove {
+                        pool.push(i);
+                    }
+                }
+                if pool.len() < 2 {
+                    continue;
+                }
+                pool.sort_by(|&x, &y| {
+                    let dx = (self.gains[x] as f64) / (self.weights[x] as f64);
+                    let dy = (self.gains[y] as f64) / (self.weights[y] as f64);
+                    dy.partial_cmp(&dx).unwrap()
+                });
+                let keep = pool.len().min(250);
+                pool.truncate(keep);
+
+                let mut samples = 0usize;
+                while samples < pair_samples {
+                    if pool.len() < 2 {
+                        break;
+                    }
+                    let b_idx = rng.gen_range(0..pool.len());
+                    let mut c_idx = rng.gen_range(0..pool.len());
+                    if c_idx == b_idx {
+                        c_idx = (c_idx + 1) % pool.len();
+                    }
+                    let b = pool[b_idx];
+                    let c = pool[c_idx];
+                    let wsum = self.weights[b] + self.weights[c];
+                    if wsum > cap_after_remove {
+                        samples += 1;
+                        continue;
+                    }
+
+                    let inter_ab = interactions[a][b] as i64;
+                    let inter_ac = interactions[a][c] as i64;
+                    let inter_bc = interactions[b][c] as i64;
+
+                    // Removing a: -contr_a
+                    // Adding b: gains[b] - inter_ab (since a removed)
+                    // Adding c: gains[c] - inter_ac + inter_bc (gain between b and c counted once)
+                    let delta = -contr_a + (self.gains[b] - inter_ab) + (self.gains[c] - inter_ac + inter_bc);
+                    if delta > 0 {
+                        self.remove_item(a);
+                        self.add_item(b);
+                        self.add_item(c);
+                        return true;
+                    }
+
+                    samples += 1;
+                }
+            }
+            false
+        }
+    }
+
+    /// If state's value is best so far, save solution and update trackers.
+    fn maybe_save(
+        save_solution: &dyn Fn(&Solution) -> Result<()>,
+        state: &State<'_>,
+        best_value: &mut i64,
+        best_items: &mut Vec<usize>,
+    ) -> Result<()> {
+        if state.value > *best_value {
+            *best_value = state.value;
+            *best_items = state.items.clone();
+            save_solution(&Solution {
+                items: best_items.clone(),
             })?;
         }
-    
-        let makespan = job_ready_time.iter().copied().max().unwrap_or(0);
-        Ok(ScheduleResult {
-            job_schedule,
-            makespan,
-        })
-    }
-    
-    
-    pub fn solve_challenge_with_effort(
-        challenge: &Challenge,
-        save_solution: &dyn Fn(&Solution) -> Result<()>,
-        effort: usize,
-    ) -> Result<()> {
-        let (random_restarts, top_k) = if effort == 0 {
-            (10usize, 0usize)
-        } else if effort == 1 {
-            (200usize, 2usize)
-        } else {
-            let random_restarts = 200usize.saturating_add(50usize.saturating_mul(effort));
-            let top_k = 2usize.saturating_mul(effort);
-            (random_restarts, top_k)
-        };
-        let local_search_tries = 1usize.saturating_add(3usize.saturating_mul(effort));
-        solve_challenge_with_params(
-            challenge,
-            save_solution,
-            random_restarts,
-            top_k,
-            local_search_tries,
-        )
-    }
-    
-    fn solve_challenge_with_params(
-        challenge: &Challenge,
-        save_solution: &dyn Fn(&Solution) -> Result<()>,
-        random_restarts: usize,
-        top_k: usize,
-        local_search_tries: usize,
-    ) -> Result<()> {
-        let save_best = |best: &ScheduleResult| -> Result<()> {
-            save_solution(&Solution {
-                job_schedule: best.job_schedule.clone(),
-            })
-        };
-        let num_jobs = challenge.num_jobs;
-    
-        let mut job_products = Vec::with_capacity(num_jobs);
-        for (product, count) in challenge.jobs_per_product.iter().enumerate() {
-            for _ in 0..*count {
-                job_products.push(product);
-            }
-        }
-        if job_products.len() != num_jobs {
-            return Err(anyhow!(
-                "Job count mismatch. Expected {}, got {}",
-                num_jobs,
-                job_products.len()
-            ));
-        }
-    
-        let mut product_work_times = Vec::with_capacity(challenge.product_processing_times.len());
-        for product_ops in challenge.product_processing_times.iter() {
-            let mut work_ops = Vec::with_capacity(product_ops.len());
-            for op in product_ops.iter() {
-                let avg = average_processing_time(op);
-                let min = min_processing_time(op);
-                let work = avg * (1.0 - WORK_MIN_WEIGHT) + min * WORK_MIN_WEIGHT;
-                work_ops.push(work);
-            }
-            product_work_times.push(work_ops);
-        }
-    
-        let mut job_ops_len = Vec::with_capacity(num_jobs);
-        let mut job_total_work: Vec<f64> = Vec::with_capacity(num_jobs);
-        for &product in job_products.iter() {
-            let work_ops = &product_work_times[product];
-            job_ops_len.push(work_ops.len());
-            job_total_work.push(work_ops.iter().sum());
-        }
-    
-        let rules = [
-            DispatchRule::MostWorkRemaining,
-            DispatchRule::MostOpsRemaining,
-            DispatchRule::LeastFlexibility,
-            DispatchRule::ShortestProcTime,
-            DispatchRule::LongestProcTime,
-        ];
-    
-        let mut best_result: Option<ScheduleResult> = None;
-        for rule in rules.iter().copied() {
-            let result = run_dispatch_rule(
-                challenge,
-                &job_products,
-                &product_work_times,
-                &job_ops_len,
-                &job_total_work,
-                rule,
-                None,
-                None,
-            )?;
-            let is_better = best_result
-                .as_ref()
-                .map_or(true, |best| result.makespan < best.makespan);
-            if is_better {
-                best_result = Some(result);
-            }
-        }
-    
-        let mut best_result = best_result.ok_or_else(|| anyhow!("No valid schedule produced"))?;
-        save_best(&best_result)?;
-    
-        let mut top_restarts: Vec<RestartResult> = Vec::new();
-    
-        if random_restarts > 0 {
-            let mut rng = SmallRng::from_seed(challenge.seed);
-            for _ in 1..=random_restarts {
-                let seed = rng.r#gen::<u64>();
-                let rule = rules[rng.gen_range(0..rules.len())];
-                let random_top_k = rng.gen_range(2..=5);
-                let mut local_rng = SmallRng::seed_from_u64(seed);
-                let result = run_dispatch_rule(
-                    challenge,
-                    &job_products,
-                    &product_work_times,
-                    &job_ops_len,
-                    &job_total_work,
-                    rule,
-                    Some(random_top_k),
-                    Some(&mut local_rng),
-                )?;
-                let makespan = result.makespan;
-                let is_better = makespan < best_result.makespan;
-                if is_better {
-                    best_result = result;
-                    save_best(&best_result)?;
-                }
-    
-                if top_k > 0 {
-                    top_restarts.push(RestartResult {
-                        makespan,
-                        rule,
-                        random_top_k,
-                        seed,
-                    });
-                    top_restarts.sort_by(|a, b| a.makespan.cmp(&b.makespan));
-                    if top_restarts.len() > top_k {
-                        top_restarts.pop();
-                    }
-                }
-            }
-        }
-    
-        if !top_restarts.is_empty() {
-            for restart in top_restarts.iter() {
-                for attempt in 0..local_search_tries {
-                    let local_seed = restart.seed.wrapping_add(attempt as u64 + 1);
-                    let mut local_rng = SmallRng::seed_from_u64(local_seed);
-                    let local_k = match attempt % 3 {
-                        0 => restart.random_top_k,
-                        1 => restart.random_top_k.saturating_sub(1),
-                        _ => restart.random_top_k.saturating_add(1),
-                    }
-                    .max(2);
-                    let result = run_dispatch_rule(
-                        challenge,
-                        &job_products,
-                        &product_work_times,
-                        &job_ops_len,
-                        &job_total_work,
-                        restart.rule,
-                        Some(local_k),
-                        Some(&mut local_rng),
-                    )?;
-                    if result.makespan < best_result.makespan {
-                        best_result = result;
-                        save_best(&best_result)?;
-                    }
-                }
-            }
-        }
-    
-        save_solution(&Solution {
-            job_schedule: best_result.job_schedule,
-        })?;
         Ok(())
     }
-    let _ = solve_challenge_with_effort(challenge, save_solution, DEFAULT_EFFORT);
-    Ok(())
+
+    let hp = parse_hyperparameters(&_hyperparameters);
+
+    let n = challenge.num_items;
+    let weights = &challenge.weights;
+    let capacity = challenge.max_weight;
+    let interactions = &challenge.interaction_values;
+
+    // Precompute sparse adjacency and potentials
+    let adj = build_adjacency(interactions);
+    let pot = compute_potentials(&adj);
+
+    // RNG seeded by challenge
+    let mut rng = SmallRng::from_seed(challenge.seed);
+
+    // Time management
+    let start_time = Instant::now();
+    let time_limit = Duration::from_millis(29_500);
+
+    // Global best trackers
+    let mut best_items: Vec<usize> = Vec::new();
+    let mut best_value: i64 = -1;
+
+    // Multi-start construction + local search
+    let max_restarts = hp.restarts.max(1);
+    let mut state = State::new(weights, &adj, capacity);
+
+    let mut rest = 0usize;
+    while rest < max_restarts {
+        if start_time.elapsed() >= time_limit {
+            break;
+        }
+
+        // GRASP construct with a randomized seed and RCL additions
+        state.construct_grasp(&pot, &mut rng, hp.grasp_top_k);
+
+        // Greedy add improvements
+        state.greedy_improve_by_add();
+        // Save if best
+        maybe_save(save_solution, &state, &mut best_value, &mut best_items)?;
+
+        // Local search: iterative improvement with add, 1-1 swap, 1-2 swap, LNS and shaking
+        let mut iter = 0usize;
+        let mut no_improve_iters = 0usize;
+        while iter < hp.ls_iterations {
+            if start_time.elapsed() >= time_limit {
+                break;
+            }
+            let mut improved = false;
+
+            // Cheap adds
+            if state.greedy_improve_by_add() {
+                improved = true;
+                no_improve_iters = 0;
+                maybe_save(save_solution, &state, &mut best_value, &mut best_items)?;
+                if start_time.elapsed() >= time_limit {
+                    break;
+                }
+            }
+
+            // 1-1 swap
+            if state.one_one_swap_improve(interactions, &mut rng, hp.ls_selected_consider, hp.ls_unselected_sample) {
+                improved = true;
+                no_improve_iters = 0;
+                maybe_save(save_solution, &state, &mut best_value, &mut best_items)?;
+            }
+
+            // 1-2 swap
+            if !improved {
+                if state.one_two_swap_improve(interactions, &mut rng, hp.ls_selected_consider, hp.two_add_pair_samples) {
+                    improved = true;
+                    no_improve_iters = 0;
+                    maybe_save(save_solution, &state, &mut best_value, &mut best_items)?;
+                }
+            }
+
+            // LNS kick if stuck: drop several worst items and refill greedily
+            if !improved && state.items.len() > 3 && hp.lns_drop_k > 0 {
+                let mut tmp = State::new(weights, &adj, capacity);
+                // Clone current state
+                tmp.selected.copy_from_slice(&state.selected);
+                tmp.pos.copy_from_slice(&state.pos);
+                tmp.items = state.items.clone();
+                tmp.weight = state.weight;
+                tmp.value = state.value;
+                tmp.gains.copy_from_slice(&state.gains);
+
+                // Identify worst contributors by contribution density
+                let mut contrs: Vec<(usize, f64)> = tmp
+                    .items
+                    .iter()
+                    .map(|&a| {
+                        let c = tmp.gains[a] as f64 / (tmp.weights[a] as f64);
+                        (a, c)
+                    })
+                    .collect();
+                contrs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+                let drop_max = hp.lns_drop_k.min(contrs.len()).max(1);
+                let k = if drop_max >= 3 { rng.gen_range(3..=drop_max) } else { drop_max };
+                for i in 0..k {
+                    let a = contrs[i].0;
+                    if tmp.selected[a] {
+                        tmp.remove_item(a);
+                    }
+                }
+                // Refill greedily
+                tmp.greedy_improve_by_add();
+
+                if tmp.value > state.value {
+                    state = tmp;
+                    improved = true;
+                    no_improve_iters = 0;
+                    maybe_save(save_solution, &state, &mut best_value, &mut best_items)?;
+                }
+            }
+
+            // Small random shake if still stuck
+            if !improved {
+                no_improve_iters += 1;
+                if no_improve_iters >= 10 && state.items.len() > 5 {
+                    let shake_k = 2usize.min(state.items.len() - 1);
+                    for _ in 0..shake_k {
+                        let idx = rng.gen_range(0..state.items.len());
+                        let a = state.items[idx];
+                        state.remove_item(a);
+                    }
+                    state.greedy_improve_by_add();
+                    maybe_save(save_solution, &state, &mut best_value, &mut best_items)?;
+                    no_improve_iters = 0;
+                } else {
+                    // allow some stagnation iterations; if no improvement quickly, break
+                    if no_improve_iters >= 3 {
+                        break;
+                    }
+                }
+            } else {
+                no_improve_iters = 0;
+            }
+            iter += 1;
+        }
+
+        maybe_save(save_solution, &state, &mut best_value, &mut best_items)?;
+        rest += 1;
+    }
+
+    // Fallback: ensure at least some feasible solution is saved
+    let selected: Vec<usize> = if best_items.is_empty() {
+        // Light greedy by potential density for fallback
+        let mut order: Vec<usize> = (0..n).collect();
+        let pot_dense = compute_potentials(&adj);
+        order.sort_by(|&a, &b| {
+            let da = (pot_dense[a] as f64) / (weights[a] as f64);
+            let db = (pot_dense[b] as f64) / (weights[b] as f64);
+            db.partial_cmp(&da).unwrap()
+        });
+        let mut total_weight: u32 = 0;
+        let mut fallback: Vec<usize> = Vec::new();
+        for i in order {
+            if total_weight + weights[i] <= capacity {
+                fallback.push(i);
+                total_weight += weights[i];
+            }
+        }
+        // Save fallback immediately
+        save_solution(&Solution { items: fallback.clone() })?;
+        fallback
+    } else {
+        best_items.clone()
+    };
     // EVOLVE-BLOCK-END
+
+    save_solution(&Solution { items: selected })?;
+    Ok(())
 }
-    
