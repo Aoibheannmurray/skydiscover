@@ -169,8 +169,17 @@ class CheckpointManager:
             json.dump(program_dict, f, cls=SafeJSONEncoder)
 
         if prompts and self.config.save_prompts_as_txt:
-            txt_path = os.path.join(programs_dir, f"{program.id}_prompt.txt")
+            valid_iteration = isinstance(program.iteration_found, int) and not isinstance(
+                program.iteration_found, bool
+            )
+            iteration = program.iteration_found if valid_iteration else -1
+            iteration_label = f"iter_{iteration:010d}" if iteration >= 0 else "iter_unknown"
+            txt_path = os.path.join(programs_dir, f"{iteration_label}_{program.id}_prompt.txt")
             with open(txt_path, "w") as f:
+                f.write(f"PROGRAM ID: {program.id}\n")
+                f.write(
+                    f"ITERATION: {program.iteration_found if iteration >= 0 else 'unknown'}\n\n"
+                )
                 for template_key, prompt in prompts.items():
                     f.write(f"{'=' * 60}\n")
                     f.write(f"TEMPLATE: {template_key}\n")
