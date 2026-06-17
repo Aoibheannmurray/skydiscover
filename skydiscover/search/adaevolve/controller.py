@@ -112,6 +112,9 @@ class AdaEvolveController(DiscoveryController):
         self._last_sampling_mode: Optional[str] = None
         self._last_sampling_intensity: Optional[float] = None
 
+        # Stagnation tracking: consecutive iterations without a global improvement
+        self._iterations_since_improvement: int = 0
+
         logger.info(
             f"AdaEvolveController initialized "
             f"(language={self.config.language}, "
@@ -253,6 +256,16 @@ class AdaEvolveController(DiscoveryController):
 
         # Ensure all islands are seeded
         self._ensure_all_islands_seeded()
+
+        # Supply initial program metrics as the fixed quality floor for the run.
+        # get_best_program() here returns the seed/initial program (no iterations yet,
+        # or on checkpoint resume the best accepted so far — always quality >= initial).
+        eval_module = getattr(self.evaluator, "_eval_module", None)
+        if eval_module is not None and hasattr(eval_module, "set_initial_metrics"):
+            initial = self.database.get_best_program()
+            if initial and initial.metrics:
+                eval_module.set_initial_metrics(initial.metrics)
+                logger.info("set_initial_metrics: quality floors set from initial program")
 
         for iteration in range(start_iteration, total):
             if self.shutdown_event.is_set():
@@ -420,18 +433,22 @@ class AdaEvolveController(DiscoveryController):
             except Exception:
                 logger.debug("Monitor callback error", exc_info=True)
 
-        # Log prompt
+        # Log prompt and immediately write .txt if configured
         if result.prompt:
+            template_key = (
+                "full_rewrite_user_message"
+                if not self.config.diff_based_generation
+                else "diff_user_message"
+            )
             self.database.log_prompt(
-                template_key=(
-                    "full_rewrite_user_message"
-                    if not self.config.diff_based_generation
-                    else "diff_user_message"
-                ),
+                template_key=template_key,
                 program_id=child.id,
                 prompt=result.prompt,
                 responses=[result.llm_response] if result.llm_response else [],
             )
+            if self.config.search.database.save_prompts_as_txt and self.output_dir:
+                self._write_prompt_txt(child, iteration, template_key, result.prompt,
+                                       result.llm_response)
 
         # Log progress
         logger.info(
@@ -451,6 +468,9 @@ class AdaEvolveController(DiscoveryController):
         # Check for new best
         if self.database.best_program_id == child.id:
             logger.info(f"New best solution found at iteration {iteration}")
+            self._iterations_since_improvement = 0
+        else:
+            self._iterations_since_improvement += 1
 
         # Checkpoint callback
         if iteration > 0 and iteration % self.config.checkpoint_interval == 0:
@@ -458,6 +478,28 @@ class AdaEvolveController(DiscoveryController):
             self.database.log_status()
             if checkpoint_callback:
                 checkpoint_callback(iteration)
+
+    def _write_prompt_txt(self, program, iteration: int, template_key: str,
+                           prompt: dict, llm_response: str) -> None:
+        """Write prompt and response to a .txt file immediately (before checkpoint)."""
+        try:
+            prompts_dir = os.path.join(self.output_dir, "programs")
+            os.makedirs(prompts_dir, exist_ok=True)
+            txt_path = os.path.join(
+                prompts_dir, f"iter_{iteration:010d}_{program.id}_prompt.txt"
+            )
+            with open(txt_path, "w") as f:
+                f.write(f"PROGRAM ID: {program.id}\n")
+                f.write(f"ITERATION: {iteration}\n\n")
+                f.write(f"{'=' * 60}\n")
+                f.write(f"TEMPLATE: {template_key}\n")
+                f.write(f"{'=' * 60}\n\n")
+                f.write("--- SYSTEM ---\n\n")
+                f.write(prompt.get("system", "") + "\n\n")
+                f.write("--- USER ---\n\n")
+                f.write(prompt.get("user", "") + "\n\n")
+        except Exception:
+            logger.debug("Failed to write prompt txt", exc_info=True)
 
     # =========================================================================
     # Child Generation
@@ -527,6 +569,14 @@ class AdaEvolveController(DiscoveryController):
                 except (AttributeError, NotImplementedError):
                     pass
 
+            # Gather rejected attempts for hill-climber history
+            rejected_attempts = []
+            if hasattr(self.database, "get_rejected_children"):
+                try:
+                    rejected_attempts = self.database.get_rejected_children(parent.id)
+                except (AttributeError, NotImplementedError):
+                    pass
+
             # Build context for prompt generation
             # Only database-derived data — config values are read by the
             # context builder from self.config directly.
@@ -536,7 +586,9 @@ class AdaEvolveController(DiscoveryController):
                 # AdaEvolve-specific keys (consumed by AdaEvolveContextBuilder)
                 "paradigm": paradigm,
                 "siblings": siblings,
+                "rejected_attempts": rejected_attempts,
                 "error_context": error_context,
+                "iterations_since_improvement": self._iterations_since_improvement,
             }
             # Include any extra prompt context
             for k, v in self._prompt_context.items():
@@ -645,12 +697,19 @@ class AdaEvolveController(DiscoveryController):
                 # No diffs found, try full rewrite
                 child_solution = parse_full_rewrite(response, self.config.language)
                 changes = "Full rewrite"
+                diffs = []
         else:
             child_solution = parse_full_rewrite(response, self.config.language)
             changes = "Full rewrite"
+            diffs = []
 
         if not child_solution:
             return SerializableResult(error="No valid solution in response", iteration=iteration)
+
+        # Notify evaluator of parent metrics (used by benchmarks that gate acceptance per-track)
+        eval_module = getattr(self.evaluator, "_eval_module", None)
+        if eval_module is not None and hasattr(eval_module, "set_parent_metrics"):
+            eval_module.set_parent_metrics(parent.metrics or {})
 
         # Evaluate
         try:
@@ -678,7 +737,7 @@ class AdaEvolveController(DiscoveryController):
             )
 
         # Build child program with full tracking info
-        child_metadata = {"changes": changes, "parent_metrics": parent.metrics}
+        child_metadata = {"changes": changes, "diffs": diffs, "parent_metrics": parent.metrics}
         if image_path:
             child_metadata["image_path"] = image_path
         child = Program(

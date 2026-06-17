@@ -40,8 +40,6 @@ logger = logging.getLogger(__name__)
 
 EXPLORE_LABEL = """\
 ## PARENT SELECTION CONTEXT
-This parent was selected through diversity-driven sampling to explore different regions.
-
 ### EXPLORATION GUIDANCE
 - Consider alternative algorithmic approaches
 - Don't be constrained by the parent's approach
@@ -52,8 +50,6 @@ Your goal: Discover new approaches that might outperform current solutions."""
 
 EXPLOIT_LABEL = """\
 ## PARENT SELECTION CONTEXT
-This parent was selected from the archive of top-performing programs.
-
 ### OPTIMIZATION GUIDANCE
 - This solution works well, but meaningful improvements are still possible
 - You may refine the existing approach OR introduce better algorithms
@@ -66,8 +62,6 @@ Your goal: Improve upon this solution."""
 
 EXPLORE_LABEL_PROMPT_OPT = """\
 ## PARENT SELECTION CONTEXT
-This prompt was selected through diversity-driven sampling to explore different instruction strategies.
-
 ### EXPLORATION GUIDANCE
 - Try a fundamentally different prompt structure or instruction strategy
 - Don't be constrained by the parent prompt's phrasing or approach
@@ -78,8 +72,6 @@ Your goal: Discover new prompt strategies that might outperform current approach
 
 EXPLOIT_LABEL_PROMPT_OPT = """\
 ## PARENT SELECTION CONTEXT
-This prompt was selected from the archive of top-performing prompts.
-
 ### REFINEMENT GUIDANCE
 - This prompt works well, but meaningful improvements are still possible
 - Refine the wording, tighten constraints, clarify ambiguous instructions
@@ -1526,6 +1518,14 @@ class AdaEvolveDatabase(ProgramDatabase):
         # Sort by iteration_found to get most recent
         children.sort(key=lambda p: getattr(p, "iteration_found", 0))
         return children[-limit:]
+
+    def get_rejected_children(self, parent_id: str, limit: int = 6) -> List[Program]:
+        """Get rejected mutation attempts for this parent on the current island."""
+        if self.use_unified_archive and self.archives:
+            archive = self.archives[self.current_island]
+            if hasattr(archive, "get_rejected_children"):
+                return archive.get_rejected_children(parent_id, limit)
+        return []
 
     # =========================================================================
     # Query Methods

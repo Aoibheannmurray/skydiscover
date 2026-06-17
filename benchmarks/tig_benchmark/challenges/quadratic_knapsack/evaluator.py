@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 import tempfile
 import logging
@@ -11,37 +12,59 @@ from skydiscover.evaluation.evaluation_result import EvaluationResult
 
 logger = logging.getLogger("benchmarks.tig_benchmark.quadratic_knapsack.evaluator")
 
-NUM_SEEDS = 95
-TRACK_ID = "n_items=1000,budget=10"
-TIMEOUT = 30
+# Tracks evaluated every iteration: (track_id_str, short_label_for_metric_keys)
+TRACKS = [
+    ("n_items=1000,budget=5",  "1000_5"),
+    ("n_items=1000,budget=10", "1000_10"),
+    ("n_items=1000,budget=25", "1000_25"),
+    ("n_items=5000,budget=10", "5000_10"),
+    ("n_items=5000,budget=25", "5000_25"),
+]
+
+TIMEOUT = 20
 BUILD_TIMEOUT = 100
 
-CASCADE_STAGE2_SEEDS = 20
-CASCADE_STAGE3_SEEDS = NUM_SEEDS
-CASCADE_STAGE2_SCORE_THRESHOLD = 0.0
+# Fixed seeds used every iteration (same seeds → deterministic comparisons)
+ALL_SEEDS = list(range(5))  # seeds 0–24 per track
 
 FAILURE_SCORE = -1_000_000.0
 
 _stage_cache: Dict = {}
+_parent_metrics: Dict = {}
+_initial_quality_metrics: Dict = {}
 
+
+def set_parent_metrics(metrics: dict) -> None:
+    """Supply the current parent's metrics so the gate can compare aggregate time."""
+    global _parent_metrics
+    _parent_metrics = dict(metrics) if metrics else {}
+
+
+def set_initial_metrics(metrics: dict) -> None:
+    """Supply the initial program's metrics to fix the per-track quality floor for the run.
+
+    Called once at startup. quality_{label} values become hard lower bounds for all children.
+    """
+    global _initial_quality_metrics
+    _initial_quality_metrics = dict(metrics) if metrics else {}
+
+
+# ---------------------------------------------------------------------------
+# Build
+# ---------------------------------------------------------------------------
 
 def build_algorithm_code(program_path: str, tig_evolve_dir: str) -> Tuple[bool, str]:
     abs_program_path = os.path.abspath(program_path)
-
     with open(abs_program_path, "r") as src:
         content = src.read()
-
     algo_path = os.path.join(tig_evolve_dir, "algo-runner/src/algorithm/mod.rs")
     with open(algo_path, "w") as f:
         f.write(content)
-
     try:
         result = subprocess.run(
             ["cargo", "build", "--release"],
             cwd=os.path.join(tig_evolve_dir, "algo-runner"),
-            capture_output=True,
-            text=True,
-            timeout=BUILD_TIMEOUT,
+            capture_output=True, text=True, timeout=BUILD_TIMEOUT,
         )
         return (result.returncode == 0, result.stderr)
     except subprocess.TimeoutExpired:
@@ -50,30 +73,36 @@ def build_algorithm_code(program_path: str, tig_evolve_dir: str) -> Tuple[bool, 
         return (False, str(e))
 
 
-def run_seed(seed: int, runner_dir: str) -> Tuple[Optional[float], Optional[float]]:
-    """Run a single seed and return (quality, time_seconds).
+# ---------------------------------------------------------------------------
+# Seed execution
+# ---------------------------------------------------------------------------
 
-    If the algorithm exceeds TIMEOUT but called save_solution before timing out,
-    the saved solution is evaluated and the full TIMEOUT is recorded as the elapsed time.
-    """
+def run_seed(
+    seed: int,
+    track_id: str,
+    runner_dir: str,
+    profile_path: Optional[str] = None,
+) -> Tuple[Optional[float], Optional[float]]:
+    """Run one seed on one track. Returns (quality, elapsed_seconds) or (None, elapsed)."""
     with tempfile.NamedTemporaryFile(suffix=".solution") as solution_file:
         solve_cmd = [
-            "target/release/algo-runner",
-            "solve",
-            TRACK_ID,
-            str(seed),
-            solution_file.name,
+            "target/release/algo-runner", "solve",
+            track_id, str(seed), solution_file.name,
         ]
 
-        elapsed: Optional[float] = None
+        run_timeout = TIMEOUT
+        if profile_path is not None:
+            solve_cmd += [
+                "--profile-output", profile_path,
+                "--profile-time", str(TIMEOUT),
+            ]
+            run_timeout = TIMEOUT + 5  # grace period for binary to write profile and exit
 
+        elapsed: Optional[float] = None
         try:
             result = subprocess.run(
-                solve_cmd,
-                capture_output=True,
-                text=True,
-                timeout=TIMEOUT,
-                cwd=runner_dir,
+                solve_cmd, capture_output=True, text=True,
+                timeout=run_timeout, cwd=runner_dir,
             )
             for line in result.stdout.strip().split("\n"):
                 if line.startswith("Time:"):
@@ -81,112 +110,226 @@ def run_seed(seed: int, runner_dir: str) -> Tuple[Optional[float], Optional[floa
         except subprocess.TimeoutExpired:
             elapsed = float(TIMEOUT)
 
-        # If no solution file was written, this seed produced nothing.
         try:
             if os.path.getsize(solution_file.name) == 0:
-                return None, None
+                return None, elapsed
         except OSError:
-            return None, None
+            return None, elapsed
 
-        # Evaluate whatever solution was saved (partial or complete).
         eval_cmd = [
-            "target/release/algo-runner",
-            "eval",
-            TRACK_ID,
-            str(seed),
-            solution_file.name,
+            "target/release/algo-runner", "eval",
+            track_id, str(seed), solution_file.name,
         ]
         try:
             eval_result = subprocess.run(
-                eval_cmd,
-                capture_output=True,
-                text=True,
-                timeout=TIMEOUT,
-                cwd=runner_dir,
+                eval_cmd, capture_output=True, text=True,
+                timeout=TIMEOUT, cwd=runner_dir,
             )
             if eval_result.returncode != 0:
-                return None, None
+                return None, elapsed
             for line in eval_result.stdout.strip().split("\n"):
                 if line.startswith("Quality:"):
                     quality = float(line.split(":")[1].strip()) / 1_000_000.0
                     return quality, elapsed
         except Exception as e:
-            logger.warning(f"Seed {seed} eval failed: {e}")
-            return None, None
+            logger.warning(f"Track {track_id} seed {seed} eval failed: {e}")
+            return None, elapsed
 
-    return None, None
+    return None, elapsed
 
 
-def run_seeds_batch(
-    num_seeds: int,
-    start_seed: int = 0,
+def _run_track_seeds(
+    seeds: List[int],
+    track_id: str,
+    label: str,
+    runner_dir: str,
+    profile_tmpdir: Optional[str] = None,
 ) -> Tuple[List[float], List[float], int]:
-    runner_dir = os.path.join(os.getcwd(), "algo-runner")
-    qualities = []
-    times = []
+    """Run seeds for one track. Profiles seed 0 when profile_tmpdir is given."""
+    qualities: List[float] = []
+    times: List[float] = []
     successful_runs = 0
 
-    for seed in range(start_seed, start_seed + num_seeds):
-        quality, elapsed = run_seed(seed, runner_dir)
+    profile_seed = seeds[0] if profile_tmpdir is not None and seeds else None
+
+    for seed in seeds:
+        profile_path = None
+        if profile_tmpdir is not None and profile_seed is not None and seed == profile_seed:
+            profile_path = os.path.join(profile_tmpdir, f"cpu_profile_{label}.txt")
+
+        quality, elapsed = run_seed(seed, track_id, runner_dir, profile_path=profile_path)
         if quality is not None and elapsed is not None:
             qualities.append(quality)
             times.append(elapsed)
             successful_runs += 1
         else:
-            logger.warning(f"Seed {seed} produced no solution")
+            logger.warning(f"Track {label} seed {seed} produced no solution")
 
     return qualities, times, successful_runs
 
 
-def _make_failure_result(compile_failure: bool, success_failure: bool, stderr: str = "") -> EvaluationResult:
+# ---------------------------------------------------------------------------
+# CPU profile filtering
+# ---------------------------------------------------------------------------
+
+def _filter_cpu_profile(raw_text: str, min_pct: float = 0.5) -> str:
+    """Strip function lines below min_pct%; pass header/separator lines through unchanged."""
+    lines = raw_text.strip().split("\n")
+    out = []
+    for line in lines:
+        m = re.match(r"\s+([\d.]+)%\s+(\S.*)", line)
+        if m:
+            if float(m.group(1)) >= min_pct:
+                out.append(line)
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _build_cpu_profile_section(profile_tmpdirs: Dict[str, str]) -> str:
+    """Assemble CPU profiles from all 5 tracks into a single feedback section."""
+    parts = []
+    for track_id, label in TRACKS:
+        tmpdir = profile_tmpdirs.get(label)
+        if tmpdir is None:
+            continue
+        cpu_path = os.path.join(tmpdir, f"cpu_profile_{label}.txt")
+        if not os.path.exists(cpu_path):
+            continue
+        with open(cpu_path) as f:
+            raw = f.read().strip()
+        if not raw:
+            continue
+        filtered = _filter_cpu_profile(raw, min_pct=0.5)
+        parts.append(f"Track {track_id}:\n{filtered}")
+
+    if not parts:
+        return ""
+
+    return (
+        "\n\n### CPU Profile\n\n"
+        "CPU usage breakdown by track (seed 0, functions ≥0.5% CPU):\n\n"
+        + "\n\n".join(parts)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Result helpers
+# ---------------------------------------------------------------------------
+
+def _make_failure_result(
+    compile_failure: bool,
+    success_failure: bool,
+    stderr: str = "",
+) -> EvaluationResult:
     return EvaluationResult(
         metrics={
             "combined_score": FAILURE_SCORE,
-            "time_percentage": 0.0,
             "program_successfully_compiles": 0.0 if compile_failure else 1.0,
-            "produces_valid_solutions": 0.0 if success_failure else 1.0,
+            "produces_valid_solutions": 0.0 if (compile_failure or success_failure) else 1.0,
+            "rejected_compile_error": 1.0 if compile_failure else 0.0,
+            "rejected_invalid_solution": 1.0 if (not compile_failure and success_failure) else 0.0,
+            "rejected_quality_floor": 0.0,
+            "rejected_time_gate": 0.0,
         },
         artifacts={"stderr": stderr} if stderr else {},
     )
 
 
-def _make_result(qualities: List[float], times: List[float], successful_runs: int, total_runs: int) -> EvaluationResult:
-    all_valid = successful_runs == total_runs
+def _make_result(per_track: Dict[str, Dict]) -> EvaluationResult:
+    """Build result from per-track data.
 
-    if not qualities:
+    combined_score = -(avg elapsed seconds across all seeds and tracks).
+    Higher combined_score means the algorithm terminates faster.
+    """
+    all_times: List[float] = []
+    all_qualities: List[float] = []
+    metrics: Dict = {
+        "program_successfully_compiles": 1.0,
+        "produces_valid_solutions": 1.0,
+    }
+
+    for _, label in TRACKS:
+        data = per_track.get(label, {})
+        qualities = data.get("qualities", [])
+        times = data.get("times", [])
+
+        if qualities:
+            metrics[f"quality_{label}"] = float(sum(qualities) / len(qualities))
+            all_qualities.extend(qualities)
+        if times:
+            metrics[f"time_{label}"] = float(sum(times) / len(times))
+            all_times.extend(times)
+
+        if data.get("has_failures"):
+            metrics["produces_valid_solutions"] = 0.0
+
+    if not all_times:
         return _make_failure_result(compile_failure=False, success_failure=True)
 
-    avg_btb = sum(qualities) / len(qualities)
-    time_percentage = (sum(times) / len(times) / TIMEOUT) * 100.0
+    avg_time = sum(all_times) / len(all_times)
+    metrics["combined_score"] = float(-avg_time)
+    if all_qualities:
+        metrics["avg_quality"] = float(sum(all_qualities) / len(all_qualities))
+
+    metrics["rejected_compile_error"] = 0.0
+    metrics["rejected_invalid_solution"] = 0.0
+    metrics["rejected_quality_floor"] = 0.0
+    metrics["rejected_time_gate"] = 0.0
 
     logger.info(
-        f"Evaluation complete: score={avg_btb:.6f}, "
-        f"time_percentage={time_percentage:.1f}%, all_valid={all_valid}"
+        f"Evaluation complete: combined_score={metrics['combined_score']:.4f} "
+        f"(avg time {avg_time:.2f}s, avg quality {metrics.get('avg_quality', float('nan')):.4f})"
     )
-
-    return EvaluationResult(
-        metrics={
-            "combined_score": float(avg_btb),
-            "time_percentage": float(time_percentage),
-            "program_successfully_compiles": 1.0,
-            "produces_valid_solutions": 1.0 if all_valid else 0.0,
-        },
-    )
+    return EvaluationResult(metrics=metrics)
 
 
-def _run_additional_seeds(start_seed: int, count: int) -> None:
-    tig_evolve_dir = _stage_cache["tig_evolve_dir"]
-    original_dir = os.getcwd()
-    os.chdir(tig_evolve_dir)
-    try:
-        q, t, s = run_seeds_batch(count, start_seed=start_seed)
-        _stage_cache["qualities"].extend(q)
-        _stage_cache["times"].extend(t)
-        _stage_cache["successful_runs"] += s
-        _stage_cache["total_runs"] += count
-    finally:
-        os.chdir(original_dir)
+def _check_gate(per_track: Dict[str, Dict]) -> Tuple[Optional[str], Optional[str]]:
+    """Gate check after running all seeds.
 
+    Returns (None, None) if the child passes, or (reason_message, category) on failure.
+    category is one of: "quality_floor", "time_gate".
+
+    Two conditions (each skipped if the relevant globals are empty):
+      1. Per-track avg quality >= initial program's quality_{label} (fixed floor).
+      2. Aggregate avg time < parent's avg time (strict improvement required).
+    """
+    # 1. Per-track quality vs initial program floor
+    if _initial_quality_metrics:
+        for _, label in TRACKS:
+            qualities = per_track.get(label, {}).get("qualities", [])
+            if not qualities:
+                continue
+            avg_quality = sum(qualities) / len(qualities)
+            floor = _initial_quality_metrics.get(f"quality_{label}")
+            if floor is not None and avg_quality < floor:
+                return (
+                    f"Track {label}: quality {avg_quality:.6f} below initial floor {floor:.6f}",
+                    "quality_floor",
+                )
+
+    # 2. Aggregate time must be strictly less than parent's
+    if _parent_metrics:
+        parent_score = _parent_metrics.get("combined_score")
+        if parent_score is not None:
+            parent_avg_time = -parent_score
+            all_times: List[float] = []
+            for _, label in TRACKS:
+                all_times.extend(per_track.get(label, {}).get("times", []))
+            if all_times:
+                avg_time = sum(all_times) / len(all_times)
+                if avg_time >= parent_avg_time:
+                    return (
+                        f"Time {avg_time:.4f}s >= parent {parent_avg_time:.4f}s — no improvement",
+                        "time_gate",
+                    )
+
+    return None, None
+
+
+# ---------------------------------------------------------------------------
+# Cascade stages
+# ---------------------------------------------------------------------------
 
 def evaluate_stage1(program_path: str) -> EvaluationResult:
     _stage_cache.clear()
@@ -198,12 +341,16 @@ def evaluate_stage1(program_path: str) -> EvaluationResult:
     try:
         build_success, build_stderr = build_algorithm_code(program_path, tig_evolve_dir)
 
+        # One persistent tempdir per track for CPU profile files (kept alive via _stage_cache)
+        profile_tmpdir_objs = {label: tempfile.TemporaryDirectory() for _, label in TRACKS}
         _stage_cache.update({
             "tig_evolve_dir": tig_evolve_dir,
-            "qualities": [],
-            "times": [],
-            "successful_runs": 0,
-            "total_runs": 0,
+            "per_track": {
+                label: {"qualities": [], "times": [], "has_failures": False}
+                for _, label in TRACKS
+            },
+            "_profile_tmpdir_objs": profile_tmpdir_objs,
+            "profile_tmpdirs": {label: td.name for label, td in profile_tmpdir_objs.items()},
         })
 
         if not build_success:
@@ -213,10 +360,10 @@ def evaluate_stage1(program_path: str) -> EvaluationResult:
         os.chdir(original_dir)
 
     logger.info("Stage 1 (compile): SUCCESS")
+    # Placeholder score — only needs to pass the cascade threshold (>= 0) to reach stage 2
     return EvaluationResult(
         metrics={
-            "combined_score": 0.001,
-            "time_percentage": 0.0,
+            "combined_score": 0.0,
             "program_successfully_compiles": 1.0,
             "produces_valid_solutions": 1.0,
         },
@@ -224,52 +371,71 @@ def evaluate_stage1(program_path: str) -> EvaluationResult:
 
 
 def evaluate_stage2(program_path: str) -> EvaluationResult:
-    """Run quick seeds to check for valid solutions, then run all remaining seeds.
+    """Full evaluation across all 5 tracks × 25 seeds.
 
-    Returns FAILURE_SCORE immediately if any quick seed fails to produce a solution.
-    Returns early if quick score is below threshold.
-    Otherwise continues to run all seeds and returns the final score.
+    Rejects if any seed produces no solution, if per-track quality falls below
+    the initial program's floor, or if aggregate time does not strictly improve
+    on the parent.
     """
     if not _stage_cache:
         return evaluate(program_path)
 
-    # Quick check: run a small batch and verify all produce valid solutions.
-    _run_additional_seeds(0, CASCADE_STAGE2_SEEDS)
-    quick_successful = _stage_cache["successful_runs"]
-    quick_total = _stage_cache["total_runs"]
+    tig_evolve_dir = _stage_cache["tig_evolve_dir"]
+    runner_dir = os.path.join(tig_evolve_dir, "algo-runner")
+    per_track = _stage_cache["per_track"]
+    profile_tmpdirs = _stage_cache.get("profile_tmpdirs", {})
 
-    if quick_successful < quick_total:
-        logger.info(f"Stage 2 (quick check): {quick_successful}/{quick_total} seeds valid — stopping")
-        return _make_failure_result(compile_failure=False, success_failure=True)
+    original_dir = os.getcwd()
+    os.chdir(tig_evolve_dir)
 
-    # Early stop: if stage 2 score is below threshold, don't proceed to full run.
-    quick_avg = sum(_stage_cache["qualities"]) / len(_stage_cache["qualities"]) if _stage_cache["qualities"] else 0.0
-    if quick_avg < CASCADE_STAGE2_SCORE_THRESHOLD:
-        logger.info(f"Stage 2 (quick check): score {quick_avg:.6f} below threshold {CASCADE_STAGE2_SCORE_THRESHOLD} — stopping")
-        return _make_result(
-            _stage_cache["qualities"],
-            _stage_cache["times"],
-            _stage_cache["successful_runs"],
-            _stage_cache["total_runs"],
-        )
+    try:
+        for track_id, label in TRACKS:
+            q, t, s = _run_track_seeds(
+                ALL_SEEDS, track_id, label, runner_dir,
+                profile_tmpdir=profile_tmpdirs.get(label),
+            )
+            per_track[label]["qualities"].extend(q)
+            per_track[label]["times"].extend(t)
+            if s < len(ALL_SEEDS):
+                per_track[label]["has_failures"] = True
 
-    logger.info(f"Stage 2 (quick check): {quick_successful}/{quick_total} seeds valid, score {quick_avg:.6f} — proceeding to full run")
+        # Any seed failed to produce a solution → reject
+        for _, label in TRACKS:
+            if per_track[label]["has_failures"]:
+                logger.info(f"Stage 2: track {label} has invalid seeds — rejecting")
+                return _make_failure_result(compile_failure=False, success_failure=True)
 
-    # All quick seeds passed — run remaining seeds for the full score.
-    already_run = _stage_cache["total_runs"]
-    seeds_to_run = CASCADE_STAGE3_SEEDS - already_run
-    if seeds_to_run > 0:
-        _run_additional_seeds(already_run, seeds_to_run)
+        # Quality floor + strict time improvement
+        failure_reason, failure_category = _check_gate(per_track)
+        if failure_reason:
+            logger.info(f"Stage 2: gate failed — {failure_reason}")
+            return EvaluationResult(
+                metrics={
+                    "combined_score": FAILURE_SCORE,
+                    "program_successfully_compiles": 1.0,
+                    "produces_valid_solutions": 1.0,
+                    "rejected_compile_error": 0.0,
+                    "rejected_invalid_solution": 0.0,
+                    "rejected_quality_floor": 1.0 if failure_category == "quality_floor" else 0.0,
+                    "rejected_time_gate": 1.0 if failure_category == "time_gate" else 0.0,
+                },
+            )
 
-    logger.info(f"Stage 2 (full run): {_stage_cache['successful_runs']}/{_stage_cache['total_runs']} seeds complete")
+        result = _make_result(per_track)
 
-    return _make_result(
-        _stage_cache["qualities"],
-        _stage_cache["times"],
-        _stage_cache["successful_runs"],
-        _stage_cache["total_runs"],
-    )
+        cpu_section = _build_cpu_profile_section(profile_tmpdirs)
+        if cpu_section:
+            result.artifacts["feedback"] = cpu_section
 
+        return result
+
+    finally:
+        os.chdir(original_dir)
+
+
+# ---------------------------------------------------------------------------
+# Non-cascade fallback (used for initial program evaluation and CLI)
+# ---------------------------------------------------------------------------
 
 def evaluate(program_path: str) -> EvaluationResult:
     tig_evolve_dir = _EXAMPLE_ROOT
@@ -278,13 +444,31 @@ def evaluate(program_path: str) -> EvaluationResult:
 
     try:
         build_success, build_stderr = build_algorithm_code(program_path, tig_evolve_dir)
-
         if not build_success:
             return _make_failure_result(compile_failure=True, success_failure=False, stderr=build_stderr)
 
-        qualities, times, successful_runs = run_seeds_batch(NUM_SEEDS)
+        runner_dir = os.path.join(tig_evolve_dir, "algo-runner")
+        per_track = {
+            label: {"qualities": [], "times": [], "has_failures": False}
+            for _, label in TRACKS
+        }
 
-        return _make_result(qualities, times, successful_runs, NUM_SEEDS)
+        with tempfile.TemporaryDirectory() as profile_tmpdir:
+            for track_id, label in TRACKS:
+                q, t, s = _run_track_seeds(
+                    ALL_SEEDS, track_id, label, runner_dir,
+                    profile_tmpdir=profile_tmpdir,
+                )
+                per_track[label]["qualities"] = q
+                per_track[label]["times"] = t
+                per_track[label]["has_failures"] = s < len(ALL_SEEDS)
+
+            result = _make_result(per_track)
+            cpu_section = _build_cpu_profile_section({label: profile_tmpdir for _, label in TRACKS})
+            if cpu_section:
+                result.artifacts["feedback"] = cpu_section
+
+        return result
 
     except Exception as e:
         logger.exception(f"Unexpected error during evaluation: {e}")
@@ -299,16 +483,22 @@ if __name__ == "__main__":
     if len(sys.argv) > 1:
         result = evaluate(sys.argv[1])
 
-        print("\n" + "="*60)
+        print("\n" + "=" * 60)
         print("EVALUATION RESULTS")
-        print("="*60)
-        print(f"Score (avg BTB):   {result.metrics['combined_score']:.6f}")
-        print(f"Time Used:         {result.metrics['time_percentage']:.1f}%")
-        print(f"Compiles:          {bool(result.metrics['program_successfully_compiles'])}")
-        print(f"Valid Solutions:   {bool(result.metrics['produces_valid_solutions'])}")
-        print("="*60)
+        print("=" * 60)
+        print(f"combined_score:  {result.metrics['combined_score']:.4f}  "
+              f"(= -avg_seconds; higher = faster)")
+        print(f"avg time:        {-result.metrics['combined_score']:.2f}s")
+        print()
+        for _, label in TRACKS:
+            q = result.metrics.get(f"quality_{label}")
+            t = result.metrics.get(f"time_{label}")
+            q_str = f"{q:.6f}" if isinstance(q, float) else "N/A"
+            t_str = f"{t:.2f}s" if isinstance(t, float) else "N/A"
+            print(f"  track {label:<8}: quality={q_str}  time={t_str}")
+        print("=" * 60)
 
         if "stderr" in result.artifacts:
-            print(f"\nStderr: {result.artifacts['stderr'][:500]}...")
+            print(f"\nStderr: {result.artifacts['stderr'][:500]}")
     else:
         print("Usage: python evaluator.py <path_to_algorithm.rs>")

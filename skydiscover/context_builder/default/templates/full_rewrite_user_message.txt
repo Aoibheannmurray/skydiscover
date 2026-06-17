@@ -27,7 +27,7 @@ as the original program, but with improved internal implementation.
 ```
 
 **CRITICAL**: Be thoughtful about your changes and explain your reasoning thoroughly.
-Include a concise docstring at the start of functions describing the exact approach taken.
+Include a concise comment at the start of functions describing the exact approach taken. Use `//` plain comments only — do NOT use `///` doc comments inside function bodies, as they cause a compile error in stable Rust.
 
 IMPORTANT: If an instruction header of "## IMPORTANT: ..." is given below the "# Current Solution", you MUST follow it. Otherwise, 
 focus on targeted improvements of the program. 

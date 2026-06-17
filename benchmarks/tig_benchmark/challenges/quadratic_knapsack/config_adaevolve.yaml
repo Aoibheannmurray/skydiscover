@@ -43,8 +43,8 @@ search:
   num_context_programs: 4
   database:
     # Population settings
-    population_size: 20
-    num_islands: 2
+    population_size: 1
+    num_islands: 1
 
     # --- Adaptive search intensity ---
     # Controls how search intensity adapts based on improvement signal (G)
@@ -60,6 +60,7 @@ search:
     use_ucb_selection: true           # UCB island selection vs round-robin
     use_migration: true               # Inter-island migration
     use_unified_archive: true         # Quality-diversity archive vs simple list
+    local_context_program_ratio: 1.0  # Ratio of local context programs to global context programs
     # fixed_intensity: 0.4            # Used when use_adaptive_search=false
 
     # --- Migration ---
@@ -103,7 +104,7 @@ prompt:
     PROBLEM
     ============================================================
 
-    This is a team-formation problem. You are given 1000 participants (items).
+    This is a team-formation problem. You are given n participants (items).
     Each pair of participants has a collaboration score (interaction value) based
     on Jaccard similarity of their shared projects. Your goal is to select a subset
     of participants that maximizes the total pairwise collaboration score, subject
@@ -117,18 +118,28 @@ prompt:
         subject to Σ weights[i] ≤ max_weight
 
     ============================================================
-    INSTANCE CHARACTERISTICS (track: n_items=1000, budget=10)
+    INSTANCE CHARACTERISTICS
     ============================================================
 
-    - n = 1000 participants
+    The algorithm is evaluated across 5 tracks with different problem sizes:
+
+      Track n_items=1000,budget=5  : n=1000, max_weight=5%  of total (~275),  ~50  items selected
+      Track n_items=1000,budget=10 : n=1000, max_weight=10% of total (~550),  ~100 items selected
+      Track n_items=1000,budget=25 : n=1000, max_weight=25% of total (~1375), ~250 items selected
+      Track n_items=5000,budget=10 : n=5000, max_weight=10% of total (~2750), ~500 items selected
+      Track n_items=5000,budget=25 : n=5000, max_weight=25% of total (~6875), ~1250 items selected
+
+    Shared properties (all tracks):
     - weights[i] ∈ [1, 10] (integer), avg ~5.5
-    - max_weight = 10% × Σ weights[i]  →  roughly 550 out of ~5500 total
-    - This means you can select approximately 100 items on average
     - interaction_values[i][j]: Jaccard similarity × 1000, stored as i32
       - Range [0, 1000]; most pairs are 0 (very sparse graph)
       - Symmetric: interaction_values[i][j] == interaction_values[j][i]
       - Diagonal is 0: interaction_values[i][i] == 0
     - The interaction graph is sparse — most items share no collaboration score
+
+    Note: for n=5000 the interaction matrix is 5000×5000. Algorithms that are
+    O(n²) per iteration will be slower on these tracks. Prefer sparse
+    adjacency-list representations and incremental gain updates.
 
     ============================================================
     INPUT FORMAT
@@ -137,7 +148,7 @@ prompt:
     Provided via `challenge: &Challenge`:
 
         challenge.seed: [u8; 32]                   — deterministic RNG seed
-        challenge.num_items: usize                  — always 1000
+        challenge.num_items: usize                  — n (1000 or 5000)
         challenge.weights: Vec<u32>                 — weight of each item
         challenge.values: Vec<u32>                  — all zero, ignore
         challenge.interaction_values: Vec<Vec<i32>> — n×n symmetric interaction matrix
@@ -159,19 +170,25 @@ prompt:
     SCORING & OBJECTIVE
     ============================================================
 
-    The score (`combined_score`) is the average BTB quality across 95 seeds:
+    combined_score = -(average elapsed seconds across all 5 tracks and all seeds)
 
-        quality = (your_total_value - baseline_total_value) / baseline_total_value
+    A higher combined_score means the algorithm terminates faster on average.
+    Example: if the algorithm takes 12.5 seconds on average,
+             combined_score = -12.5.
 
-    where the baseline is a tabu-search solver. The baseline is strong.
+    Per-track metrics shown in # Current Solution:
+      quality_1000_5,  time_1000_5   — track n_items=1000,budget=5
+      quality_1000_10, time_1000_10  — track n_items=1000,budget=10
+      quality_1000_25, time_1000_25  — track n_items=1000,budget=25
+      quality_5000_10, time_5000_10  — track n_items=5000,budget=10
+      quality_5000_25, time_5000_25  — track n_items=5000,budget=25
 
-    - combined_score > 0.0  means you beat the tabu-search baseline
-    - combined_score > 0.22 would be a good result — aim for this and beyond
-    - combined_score is maximized; higher is always better
+    where quality = (your_value − baseline_value) / baseline_value
+          time    = avg elapsed seconds (wall clock) on that track
 
-    The `time_percentage` metric shows how much of the 30-second time limit
-    you used on average. It does not affect scoring, but if it is low you have
-    spare budget to run more local search iterations.
+    HARD CONSTRAINTS (a mutation that violates either is rejected):
+    - per-track avg quality must not fall below the initial program's quality on that track
+    - aggregate avg time across all tracks and seeds must strictly improve vs the parent
 
     ============================================================
     TIME LIMIT & SAVING SOLUTIONS
@@ -186,31 +203,35 @@ prompt:
     This ensures a good solution is always captured even if time runs out.
 
     ============================================================
-    ALGORITHMIC STRATEGY (STRONGLY ENCOURAGED)
+    SPEED OPTIMISATION TECHNIQUES
     ============================================================
 
-    The baseline is tabu search — you need to beat it. Consider:
+    Consider any of the following to make the algorithm faster:
 
-    Phase 1 — Fast Construction
-    - Greedy by marginal gain: for each candidate item, compute the gain of adding
-      it (sum of interaction_values with already-selected items), normalised by weight
-    - Seed from high-degree nodes in the interaction graph
-    - Multi-start with different random orderings
-
-    Phase 2 — Iterative Improvement (use full 30 seconds, save on every improvement)
-    - 1-swap: swap one selected item for one unselected item if it improves value
-    - 2-opt: swap two selected items for two unselected items
-    - Add/remove moves: add a light item or remove a low-contribution item
-    - Tabu search: maintain a tabu list of recently moved items
-    - Simulated annealing with restarts
-    - Large neighbourhood search: drop k items, re-greedily fill
-
-    Key efficiency tips:
-    - Maintain a `gain[i]` array = Σ interaction_values[i][j] for j in selected
-      Update incrementally on each add/remove rather than recomputing from scratch
-    - Use i64 for value accumulation to avoid overflow
-    - The interaction matrix is sparse — consider storing only non-zero pairs as
-      an adjacency list for faster iteration
+    - Faster sorting / search methods
+    - Hashing
+    - Preprocessing / indexing
+    - Caching / memoization
+    - Dynamic programming
+    - Divide and conquer
+    - Pruning / branch and bound
+    - Specialised data structures
+    - Two-pointer techniques
+    - Sliding window methods
+    - In-place algorithms
+    - Vectorization
+    - Batch processing
+    - Bit manipulation / bitsets
+    - Sparse representations
+    - Approximation / randomized techniques
+    - Cache-friendly memory layout
+    - Reduced allocation / copying
+    - Lazy evaluation / streaming
+    - Early stopping / short-circuiting
+    - Exploiting problem structure
+    - Incremental updates
+    - Precomputation / lookup tables
+    - Lower-level implementation of hotspots
 
     ============================================================
     CODE CONSTRAINTS
@@ -228,32 +249,18 @@ prompt:
     - Add imports outside the block
     - Define multiple Hyperparameters structs
 
-    ============================================================
-    RUST RULES
-    ============================================================
+    Structure your code by extracting distinct algorithmic steps into named `fn`
+    definitions inside the evolve block, marked `#[inline(never)]`. For example:
+    greedy construction, local search / tabu loop, perturbation, polish / swap
+    phase — whatever natural units your algorithm has. This makes the CPU profile
+    meaningful. Do not change any logic when extracting functions.
 
-    1. Only modify the existing Hyperparameters struct; do not create duplicates.
-
-    2. Use i64 for objective accumulation to avoid overflow:
-
-           let mut total_value: i64 = 0;
-
-    3. Count symmetric interactions once:
-
-           for i in 0..n {
-               for j in (i+1)..n { ... }
-           }
-
-    4. For randomness:
-
-           use rand::prelude::{SliceRandom, IteratorRandom};
-           let mut rng = SmallRng::from_seed(challenge.seed);
 
     ============================================================
     RANDOMNESS
     ============================================================
-
-        let mut rng = SmallRng::from_seed(challenge.seed);
+    use rand::prelude::{SliceRandom, IteratorRandom};
+    let mut rng = SmallRng::from_seed(challenge.seed);
 
 
 
@@ -262,7 +269,7 @@ prompt:
 
 # Evaluator configuration
 evaluator:
-  timeout: 5000
+  timeout: 7200  # 5 tracks × 25 seeds × 30s = 3750s minimum; budget for n=5000 overhead
   max_retries: 3
   cascade_evaluation: true
   cascade_thresholds: [0, 0]

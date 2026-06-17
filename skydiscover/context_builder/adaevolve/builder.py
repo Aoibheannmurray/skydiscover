@@ -131,9 +131,11 @@ class AdaEvolveContextBuilder(DefaultContextBuilder):
 
         Sections are included in priority order:
         1. Evaluator feedback (highest value — shows why parent fails)
-        2. Paradigm breakthrough guidance (when globally stagnating)
-        3. Sibling context (previous mutations of this parent)
-        4. Error retry context (when retrying after failure)
+        2. Attempt history (what the parent improved, + last 6 rejected mutations)
+        3. Stagnation alert (when stuck for stagnation_window+ consecutive iterations)
+        4. Paradigm breakthrough guidance (when globally stagnating, overrides stagnation)
+        5. Sibling context (population-based mode; empty in hill-climber mode)
+        6. Error retry context (when retrying after failure)
         """
         # Extract parent program from current_program dict
         if isinstance(current_program, dict):
@@ -144,26 +146,38 @@ class AdaEvolveContextBuilder(DefaultContextBuilder):
         language = self.config.language or "python"
         paradigm = context.get("paradigm")
         siblings = context.get("siblings", [])
+        rejected_attempts = context.get("rejected_attempts", [])
         error_context = context.get("error_context")
+        iterations_since_improvement = context.get("iterations_since_improvement", 0)
+        stagnation_window = self.context_config.stagnation_window
 
         sections: List[str] = []
 
-        # 1. Evaluator feedback from parent artifacts
+        # 1. Evaluator feedback from parent artifacts (timeline ± CPU profile)
         feedback_section = self._format_evaluator_feedback(parent_program)
         if feedback_section:
             sections.append(feedback_section)
 
-        # 2. Paradigm breakthrough guidance
+        # 2. Attempt history (what this parent replaced + what was tried and failed)
+        history_section = self._format_attempt_history(parent_program, rejected_attempts)
+        if history_section:
+            sections.append(history_section)
+
+        # 3. Stagnation alert (when stuck for stagnation_window+ iterations)
+        if iterations_since_improvement >= stagnation_window and not paradigm:
+            sections.append(self._format_stagnation_guidance(iterations_since_improvement))
+
+        # 4. Paradigm breakthrough guidance
         if paradigm:
             sections.append(self._format_paradigm_guidance(paradigm, language))
 
-        # 3. Sibling context
+        # 5. Sibling context (population-based mode; empty in hill-climber mode)
         if siblings:
             sibling_section = self._format_sibling_context(siblings, parent_program)
             if sibling_section:
                 sections.append(sibling_section)
 
-        # 4. Error retry context
+        # 6. Error retry context
         if error_context:
             sections.append(self._format_error_context(error_context))
 
@@ -177,13 +191,131 @@ class AdaEvolveContextBuilder(DefaultContextBuilder):
     # =========================================================================
 
     @staticmethod
-    def _format_evaluator_feedback(parent_program: Program) -> Optional[str]:
+    def _format_diff_blocks(diffs: List, max_lines_per_block: int = 12) -> str:
+        """Format SEARCH/REPLACE diff blocks, truncating long ones."""
+        if not diffs:
+            return ""
+        parts = []
+        for search_text, replace_text in diffs:
+            search_lines = search_text.split("\n")
+            replace_lines = replace_text.split("\n")
+            if len(search_lines) > max_lines_per_block:
+                search_text = "\n".join(search_lines[:max_lines_per_block]) + "\n  ... (truncated)"
+            if len(replace_lines) > max_lines_per_block:
+                replace_text = "\n".join(replace_lines[:max_lines_per_block]) + "\n  ... (truncated)"
+            parts.append(f"<<<<<<< SEARCH\n{search_text}\n=======\n{replace_text}\n>>>>>>> REPLACE")
+        return "\n".join(parts)
+
+    @staticmethod
+    def _format_attempt_history(
+        parent_program: Program, rejected_attempts: List[Program]
+    ) -> Optional[str]:
+        """
+        Format mutation history for the current parent program.
+
+        Shows two things:
+        1. What the parent itself replaced (its score improvement over its own parent)
+        2. Rejected mutations that were tried from this parent and didn't improve,
+           including the actual SEARCH/REPLACE diffs that were applied.
+        """
+        lines = ["## ATTEMPT HISTORY"]
+        has_content = False
+
+        # Show what the current parent improved from (case: parent was accepted)
+        parent_metadata = getattr(parent_program, "metadata", {}) or {}
+        prev_metrics = parent_metadata.get("parent_metrics", {})
+        prev_score = prev_metrics.get("combined_score") if prev_metrics else None
+        curr_score = (getattr(parent_program, "metrics", {}) or {}).get("combined_score")
+
+        if prev_score is not None and curr_score is not None:
+            delta = curr_score - prev_score
+            changes = parent_metadata.get("changes", "")
+            diffs = parent_metadata.get("diffs", [])
+            lines.append(
+                f"This program was accepted from its parent: {prev_score:.6f} → {curr_score:.6f} ({delta:+.4f})"
+            )
+            if changes:
+                lines.append(f"What changed: {changes}")
+            if diffs:
+                diff_str = AdaEvolveContextBuilder._format_diff_blocks(diffs)
+                lines.append(f"Changes that produced this improvement:\n{diff_str}")
+            has_content = True
+
+        # Show rejected mutations from this parent (up to 6, most recent last)
+        if rejected_attempts:
+            lines.append(
+                f"\nPrevious mutations of this program that were REJECTED ({len(rejected_attempts)} attempts — try something different):"
+            )
+            for i, attempt in enumerate(rejected_attempts, 1):
+                attempt_score = (getattr(attempt, "metrics", {}) or {}).get("combined_score")
+                attempt_meta = getattr(attempt, "metadata", {}) or {}
+                changes = attempt_meta.get("changes", "no description")
+                diffs = attempt_meta.get("diffs", [])
+
+                score_str = ""
+                if attempt_score is not None and curr_score is not None:
+                    delta = attempt_score - curr_score
+                    score_str = f"score={attempt_score:.6f} ({delta:+.4f} vs current)"
+                elif attempt_score is not None:
+                    score_str = f"score={attempt_score:.6f}"
+
+                lines.append(f"\n### Rejected attempt {i}: {score_str}")
+                lines.append(f"Summary: {changes}")
+
+                if diffs:
+                    diff_str = AdaEvolveContextBuilder._format_diff_blocks(diffs)
+                    lines.append(f"Changes applied:\n{diff_str}")
+
+            has_content = True
+
+        if not has_content:
+            return None
+
+        return "\n".join(lines)
+
+    @staticmethod
+    def _format_stagnation_guidance(iterations_since_improvement: int) -> str:
+        """
+        Format a stagnation alert when no improvement has been seen for several iterations.
+
+        Shows category-level inspiration (not prescriptions) when deeply stuck.
+        This is shown instead of the paradigm section when the search is locally stuck
+        but the paradigm breakthrough system is not active.
+        """
+        base = (
+            f"## IMPORTANT: STAGNATION — {iterations_since_improvement} ITERATIONS WITHOUT IMPROVEMENT\n\n"
+            "Small tweaks to the current algorithm are clearly not working. "
+            "You need a fundamentally different approach.\n\n"
+            "Do NOT repeat variations of the rejected attempts above."
+        )
+
+        # After deeper stagnation, add non-prescriptive inspiration
+        if iterations_since_improvement >= 10:
+            base += (
+                "\n\nFor inspiration — these are directions that sometimes unlock progress on scheduling "
+                "problems, not instructions. Use them only if they suggest something genuinely different "
+                "from what the current program does:\n"
+                "- Restart the local search from a different initial solution (random restart, perturbation)\n"
+                "- Try a completely different neighborhood (e.g. job-based moves instead of machine-based)\n"
+                "- Use population-level recombination instead of single-solution search\n"
+                "- Decompose the problem differently (e.g. solve machines independently then reconcile)\n"
+                "- Change the acceptance criterion (e.g. allow worse solutions to escape local optima)\n\n"
+                "Or ignore these entirely and try something you think will work."
+            )
+
+        return base
+
+    def _format_evaluator_feedback(self, parent_program: Program) -> Optional[str]:
         """
         Format evaluator feedback from parent's artifacts.
 
-        The evaluator may return diagnostic feedback (e.g. analysis of failed
-        examples) in artifacts["feedback"]. This is injected into the prompt
-        so the LLM can make targeted improvements instead of guessing.
+        The evaluator may return diagnostic feedback (e.g. a solution timeline
+        and CPU profile) in artifacts["feedback"]. This is injected into the
+        prompt so the LLM can make targeted improvements instead of guessing.
+
+        The CPU breakdown section is included only when show_cpu_profile=true
+        in the prompt config, since it can mislead the LLM into micro-optimising
+        the eval kernel rather than improving the search strategy.
         """
         artifacts = getattr(parent_program, "artifacts", None)
         if not artifacts:
@@ -193,16 +325,24 @@ class AdaEvolveContextBuilder(DefaultContextBuilder):
         if not feedback or not isinstance(feedback, str):
             return None
 
+        # Optionally strip the CPU profile section
+        if not self.context_config.show_cpu_profile:
+            cpu_marker = "\n\n### CPU Profile"
+            cpu_idx = feedback.find(cpu_marker)
+            if cpu_idx != -1:
+                feedback = feedback[:cpu_idx]
+
+        feedback = feedback.strip()
+        if not feedback:
+            return None
+
         # Truncate very long feedback to keep prompt focused
         max_len = 2000
         if len(feedback) > max_len:
             feedback = feedback[:max_len] + "\n... (truncated)"
 
         return (
-            "## EVALUATOR FEEDBACK ON CURRENT PROGRAM\n"
-            "The evaluator analyzed cases where the current program failed "
-            "and produced the following diagnostic feedback. "
-            "Use this to make targeted improvements:\n\n"
+            "## RUNTIME PROFILE\n\n"
             f"{feedback}"
         )
 
@@ -290,7 +430,7 @@ class AdaEvolveContextBuilder(DefaultContextBuilder):
                 unchanged += 1
 
             entries.append(
-                f"  {i}. {parent_fitness:.4f} -> {child_fitness:.4f} " f"({delta:+.4f}) [{status}]"
+                f"  {i}. {parent_fitness:.6f} -> {child_fitness:.6f} " f"({delta:+.4f}) [{status}]"
             )
 
         lines = [

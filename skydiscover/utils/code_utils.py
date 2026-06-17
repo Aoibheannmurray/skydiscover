@@ -254,7 +254,7 @@ def extract_solution_language(solution: str) -> str:
         return "cpp"
     elif re.search(r"^(function|var|let|const|console\.log)", solution, re.MULTILINE):
         return "javascript"
-    elif re.search(r"^(module|fn|let mut|impl)", solution, re.MULTILINE):
+    elif re.search(r"^(module|fn|let mut|impl|use crate::|use std::)", solution, re.MULTILINE):
         return "rust"
     elif re.search(r"^(SELECT|CREATE TABLE|INSERT INTO)", solution, re.MULTILINE):
         return "sql"

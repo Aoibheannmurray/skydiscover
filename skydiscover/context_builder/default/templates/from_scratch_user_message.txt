@@ -8,6 +8,6 @@ Generate a new solution that achieves a high COMBINED_SCORE.
 ```
 
 **CRITICAL**: Be thoughtful and explain your reasoning thoroughly.
-Include a concise docstring at the start of functions describing the exact approach taken.
+Include a concise comment at the start of functions describing the exact approach taken. Use `//` plain comments only — do NOT use `///` doc comments inside function bodies, as they cause a compile error in stable Rust.
 
 {timeout_warning}

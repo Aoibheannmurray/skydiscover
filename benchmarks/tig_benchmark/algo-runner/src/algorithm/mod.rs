@@ -1,665 +1,829 @@
 // DO NOT CHANGE THESE IMPORTS
 use crate::challenge::{Challenge, Solution};
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use rand::{rngs::SmallRng, Rng, SeedableRng};
-use rand::prelude::{SliceRandom, IteratorRandom};
+use rand::seq::SliceRandom;
+
+pub fn help() {
+    println!("Tabu Search with Strategic Oscillation for Quadratic Knapsack");
+    println!();
+    println!("Uses tabu search that explores infeasible regions via an adaptive penalty");
+    println!("factor (alpha) that oscillates the search around the feasibility boundary.");
+    println!("Includes greedy initialization, multi-level perturbation on stall, and a");
+    println!("post-search polish phase with k-for-k swaps.");
+    println!();
+    println!("Hyperparameters:");
+    println!("  alpha_factor (f64, default 1.0005)        - Multiplier for adaptive penalty adjustment each iteration");
+    println!("  tabu_tenure_scale (f64, default 1.0)      - Scales tabu tenure relative to sqrt(n)");
+    println!("  stall_limit_numerator (usize, default 5000000) - Numerator for stall limit (divided by n)");
+    println!("  stall_limit_min (usize, default 5000)     - Minimum stall limit before perturbation");
+    println!("  max_iters (usize, default 1000)           - Maximum tabu-search iterations");
+    println!("  perturb_small_frac (f64, default 20.0)    - Divisor for small perturbation count (n / frac)");
+    println!("  perturb_medium_frac (f64, default 15.0)   - Divisor for medium perturbation count (n / frac)");
+    println!("  p_small_perturb (u32, default 50)         - Probability (0-100) of small perturbation on stall");
+    println!("  p_medium_perturb (u32, default 85)        - Cumulative probability threshold for medium perturbation");
+    println!("  max_swap_k (usize, default 2)             - Max swap order in polish phase (1 = 1-for-1 only, 2 = up to 2-for-2)");
+    println!("  greedy_noise_low (f64, default 0.5)       - Lower bound of noise multiplier for restart greedy");
+    println!("  greedy_noise_high (f64, default 1.5)      - Upper bound of noise multiplier for restart greedy");
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy)]
+pub struct Hyperparameters {
+    pub alpha_factor: f64,
+    pub tabu_tenure_scale: f64,
+    pub stall_limit_numerator: usize,
+    pub stall_limit_min: usize,
+    pub max_iters: usize,
+    pub perturb_small_frac: f64,
+    pub perturb_medium_frac: f64,
+    pub p_small_perturb: u32,
+    pub p_medium_perturb: u32,
+    pub max_swap_k: usize,
+    pub greedy_noise_low: f64,
+    pub greedy_noise_high: f64,
+}
+
+impl Hyperparameters {
+    pub fn initialize(h: &Option<Map<String, Value>>) -> Self {
+        let mut p = Self {
+            alpha_factor: 1.0005,
+            tabu_tenure_scale: 1.0,
+            stall_limit_numerator: 5_000_000,
+            stall_limit_min: 5_000,
+            max_iters: 1_000,
+            perturb_small_frac: 20.0,
+            perturb_medium_frac: 15.0,
+            p_small_perturb: 50,
+            p_medium_perturb: 85,
+            max_swap_k: 2,
+            greedy_noise_low: 0.5,
+            greedy_noise_high: 1.5,
+        };
+        if let Some(m) = h {
+            if let Some(v) = m.get("alpha_factor").and_then(|v| v.as_f64()) { p.alpha_factor = v; }
+            if let Some(v) = m.get("tabu_tenure_scale").and_then(|v| v.as_f64()) { p.tabu_tenure_scale = v; }
+            if let Some(v) = m.get("stall_limit_numerator").and_then(|v| v.as_u64()) { p.stall_limit_numerator = v as usize; }
+            if let Some(v) = m.get("stall_limit_min").and_then(|v| v.as_u64()) { p.stall_limit_min = v as usize; }
+            if let Some(v) = m.get("max_iters").and_then(|v| v.as_u64()) { p.max_iters = v as usize; }
+            if let Some(v) = m.get("perturb_small_frac").and_then(|v| v.as_f64()) { p.perturb_small_frac = v; }
+            if let Some(v) = m.get("perturb_medium_frac").and_then(|v| v.as_f64()) { p.perturb_medium_frac = v; }
+            if let Some(v) = m.get("p_small_perturb").and_then(|v| v.as_u64()) { p.p_small_perturb = v as u32; }
+            if let Some(v) = m.get("p_medium_perturb").and_then(|v| v.as_u64()) { p.p_medium_perturb = v as u32; }
+            if let Some(v) = m.get("max_swap_k").and_then(|v| v.as_u64()) { p.max_swap_k = v as usize; }
+            if let Some(v) = m.get("greedy_noise_low").and_then(|v| v.as_f64()) { p.greedy_noise_low = v; }
+            if let Some(v) = m.get("greedy_noise_high").and_then(|v| v.as_f64()) { p.greedy_noise_high = v; }
+        }
+        p
+    }
+}
 
 pub fn solve_challenge(
     challenge: &Challenge,
     save_solution: &dyn Fn(&Solution) -> Result<()>,
-    _hyperparameters: &Option<Map<String, Value>>,
+    hyperparameters: &Option<Map<String, Value>>,
 ) -> Result<()> {
     // EVOLVE-BLOCK-START
 
-    use std::time::{Duration, Instant};
+    // APPROACH: Tabu Search with Strategic Oscillation
+    //
+    // This fundamentally different approach uses a Tabu Search algorithm that is allowed
+    // to explore infeasible regions (Strategic Oscillation). It dynamically penalizes
+    // constraint violations using an adaptive penalty factor `alpha`.
+    //
+    // 1. The neighborhood consists of all possible single-item flips (Add or Remove).
+    // 2. `alpha` is adjusted every iteration: increased if infeasible, decreased if feasible.
+    //    This forces the search to naturally oscillate around the feasibility boundary,
+    //    implicitly exploring complex swaps (Add-then-Remove or Remove-then-Add) without
+    //    the O(n^2) cost of explicit swap evaluation.
+    // 3. A Tabu list prevents reversing recent moves to escape local optima.
+    // 4. Strong perturbations are applied if the best feasible solution stalls.
+    // 5. Uses a flat adjacency list for maximum cache locality and speed.
 
-    #[derive(Serialize, Deserialize, Clone, Debug)]
-    struct Hyperparameters {
-        // Number of construction restarts (upper bound; time limit may cut earlier)
-        restarts: usize,
-        // Max iterations of local search per restart
-        ls_iterations: usize,
-        // Number of selected items considered as removal candidates (lowest contribution)
-        ls_selected_consider: usize,
-        // Sample size of unselected items per swap evaluation
-        ls_unselected_sample: usize,
-        // LNS: maximum number of worst items to drop (adaptive 3..=lns_drop_k)
-        lns_drop_k: usize,
-        // GRASP: top-k randomized choice during greedy addition
-        grasp_top_k: usize,
-        // Sampled 1-2 swap: number of candidate pairs to test per considered removed item
-        two_add_pair_samples: usize,
-    }
-
-    impl Default for Hyperparameters {
-        fn default() -> Self {
-            Hyperparameters {
-                restarts: 10_000,
-                ls_iterations: 1_000_000,
-                ls_selected_consider: 60,
-                ls_unselected_sample: 400,
-                lns_drop_k: 15,
-                grasp_top_k: 6,
-                two_add_pair_samples: 150,
-            }
-        }
-    }
-
-    /// Parse hyperparameters from serde_json::Map; falls back to defaults if missing.
-    fn parse_hyperparameters(map: &Option<Map<String, Value>>) -> Hyperparameters {
-        let mut hp = Hyperparameters::default();
-        if let Some(m) = map {
-            if let Some(v) = m.get("restarts").and_then(|v| v.as_u64()) {
-                hp.restarts = v as usize;
-            }
-            if let Some(v) = m.get("ls_iterations").and_then(|v| v.as_u64()) {
-                hp.ls_iterations = v as usize;
-            }
-            if let Some(v) = m.get("ls_selected_consider").and_then(|v| v.as_u64()) {
-                hp.ls_selected_consider = v as usize;
-            }
-            if let Some(v) = m.get("ls_unselected_sample").and_then(|v| v.as_u64()) {
-                hp.ls_unselected_sample = v as usize;
-            }
-            if let Some(v) = m.get("lns_drop_k").and_then(|v| v.as_u64()) {
-                hp.lns_drop_k = v as usize;
-            }
-            if let Some(v) = m.get("grasp_top_k").and_then(|v| v.as_u64()) {
-                hp.grasp_top_k = v as usize;
-            }
-            if let Some(v) = m.get("two_add_pair_samples").and_then(|v| v.as_u64()) {
-                hp.two_add_pair_samples = v as usize;
-            }
-        }
-        hp
-    }
-
-    /// Build sparse adjacency list of positive interactions for quick marginal gain updates.
-    fn build_adjacency(interactions: &Vec<Vec<i32>>) -> Vec<Vec<(usize, i32)>> {
-        let n = interactions.len();
-        let mut adj: Vec<Vec<(usize, i32)>> = vec![Vec::new(); n];
-        for i in 0..n {
-            let row = &interactions[i];
-            for j in 0..n {
-                let v = row[j];
-                if i != j && v > 0 {
-                    adj[i].push((j, v));
-                }
-            }
-        }
-        adj
-    }
-
-    /// Precompute item "potentials" = sum of all its positive interactions; used for seeding.
-    fn compute_potentials(adj: &Vec<Vec<(usize, i32)>>) -> Vec<i64> {
-        let n = adj.len();
-        let mut pot = vec![0i64; n];
-        for i in 0..n {
-            let mut s: i64 = 0;
-            for &(_, v) in &adj[i] {
-                s += v as i64;
-            }
-            pot[i] = s;
-        }
-        pot
-    }
-
-    /// Incremental state for selection with fast marginal gain maintenance.
-    struct State<'a> {
+    // ---- Phase: adjacency-list construction ----
+    #[inline(never)]
+    fn build_adjacency_list(
         n: usize,
-        selected: Vec<bool>,
-        pos: Vec<usize>, // index in items or usize::MAX if not selected
-        items: Vec<usize>,
-        weight: u32,
-        value: i64,
-        gains: Vec<i64>,
-        weights: &'a [u32],
-        adj: &'a Vec<Vec<(usize, i32)>>,
-        capacity: u32,
+        interaction_values: &[Vec<i32>],
+    ) -> (Vec<usize>, Vec<(usize, i64)>) {
+        // Build symmetric sparse adjacency lists (CSR) using a two-pass method:
+        // 1) Count degrees by scanning only the upper triangle.
+        // 2) Prefix-sum to get offsets; allocate exact capacity.
+        // 3) Fill edges in a second scan without per-node Vec allocations.
+        let mut deg = vec![0usize; n];
+        for i in 0..n {
+            let row = &interaction_values[i];
+            for j in (i + 1)..n {
+                let w = row[j];
+                if w > 0 {
+                    deg[i] += 1;
+                    deg[j] += 1;
+                }
+            }
+        }
+
+        let mut adj_offsets = vec![0usize; n + 1];
+        for i in 0..n {
+            adj_offsets[i + 1] = adj_offsets[i] + deg[i];
+        }
+        let m = adj_offsets[n];
+        let mut adj_edges = vec![(0usize, 0i64); m];
+        let mut next_pos = adj_offsets[..n].to_vec();
+
+        for i in 0..n {
+            let row = &interaction_values[i];
+            for j in (i + 1)..n {
+                let w = row[j];
+                if w > 0 {
+                    let w64 = w as i64;
+                    let p_i = next_pos[i];
+                    adj_edges[p_i] = (j, w64);
+                    next_pos[i] += 1;
+
+                    let p_j = next_pos[j];
+                    adj_edges[p_j] = (i, w64);
+                    next_pos[j] += 1;
+                }
+            }
+        }
+        (adj_offsets, adj_edges)
     }
 
-    impl<'a> State<'a> {
-        /// Create an empty feasible state with no items selected.
-        fn new(weights: &'a [u32], adj: &'a Vec<Vec<(usize, i32)>>, capacity: u32) -> Self {
-            let n = weights.len();
-            State {
-                n,
-                selected: vec![false; n],
-                pos: vec![usize::MAX; n],
-                items: Vec::with_capacity(n.min(1024)),
-                weight: 0,
-                value: 0,
-                gains: vec![0i64; n],
-                weights,
-                adj,
-                capacity,
+    // ---- Phase: greedy initialisation ----
+    #[inline(never)]
+    fn greedy_init(
+        n: usize,
+        values: &[u32],
+        weights: &[i64],
+        max_weight_i64: i64,
+        adj_offsets: &[usize],
+        adj_edges: &[(usize, i64)],
+        state: &mut SolutionState,
+    ) -> (Vec<f64>, Vec<usize>) {
+        // Greedy construction using potential = (linear + sum of edge weights) / weight.
+        // Iterates items in descending potential and flips in while feasible.
+        let mut potential = vec![0.0; n];
+        for i in 0..n {
+            let mut pot = values[i] as f64;
+            let start = adj_offsets[i];
+            let end = adj_offsets[i + 1];
+            for k in start..end {
+                pot += adj_edges[k].1 as f64;
+            }
+            potential[i] = pot / weights[i] as f64;
+        }
+
+        let mut candidates: Vec<usize> = (0..n).collect();
+        candidates.sort_unstable_by(|&a, &b| potential[b].partial_cmp(&potential[a]).unwrap());
+
+        for &i in &candidates {
+            if state.weight + weights[i] <= max_weight_i64 {
+                flip(i, state, adj_offsets, adj_edges, weights);
             }
         }
 
-        /// Reset to empty selection and clear all counters.
-        fn clear(&mut self) {
-            self.selected.fill(false);
-            self.pos.fill(usize::MAX);
-            self.items.clear();
-            self.weight = 0;
-            self.value = 0;
-            self.gains.fill(0);
-        }
+        (potential, candidates)
+    }
 
-        /// Add an item; increases total value by its current marginal gain and updates neighbor gains.
-        fn add_item(&mut self, i: usize) {
-            debug_assert!(!self.selected[i], "add_item: item already selected");
-            debug_assert!(self.weight + self.weights[i] <= self.capacity, "add_item: capacity exceeded");
-            let delta = self.gains[i];
-            self.value += delta;
-            self.weight += self.weights[i];
-            for &(j, v) in &self.adj[i] {
-                self.gains[j] += v as i64;
-            }
-            self.selected[i] = true;
-            self.pos[i] = self.items.len();
-            self.items.push(i);
-        }
-
-        /// Remove an item; decreases total value by its current contribution and updates neighbor gains.
-        fn remove_item(&mut self, i: usize) {
-            debug_assert!(self.selected[i], "remove_item: item not selected");
-            let delta = self.gains[i];
-            self.value -= delta;
-            self.weight -= self.weights[i];
-            for &(j, v) in &self.adj[i] {
-                self.gains[j] -= v as i64;
-            }
-            self.selected[i] = false;
-            let idx = self.pos[i];
-            debug_assert!(idx != usize::MAX);
-            let last = self.items.pop().unwrap();
-            if idx < self.items.len() {
-                self.items[idx] = last;
-                self.pos[last] = idx;
-            }
-            self.pos[i] = usize::MAX;
-        }
-
-        /// Return an RCL (restricted candidate list) of up to top_k add candidates scored by blended (gain,potential)/weight.
-        fn top_add_candidates(&self, pot: &Vec<i64>, top_k: usize, beta: f64) -> Vec<usize> {
-            let cap_left = self.capacity - self.weight;
-            if cap_left == 0 || top_k == 0 {
-                return Vec::new();
-            }
-            let mut best: Vec<(usize, f64)> = Vec::with_capacity(top_k);
-            for i in 0..self.n {
-                if self.selected[i] {
-                    continue;
-                }
-                let w = self.weights[i];
-                if w > cap_left {
-                    continue;
-                }
-                let gain = self.gains[i] as f64;
-                let score = (beta * gain + (1.0 - beta) * (pot[i] as f64)) / (w as f64);
-                if score <= 0.0 {
-                    continue;
-                }
-                if best.len() < top_k {
-                    best.push((i, score));
-                    // insertion sort for small k
-                    let mut j = best.len();
-                    while j > 1 && best[j - 1].1 > best[j - 2].1 {
-                        best.swap(j - 1, j - 2);
-                        j -= 1;
-                    }
-                } else if score > best.last().unwrap().1 {
-                    best.pop();
-                    best.push((i, score));
-                    let mut j = best.len();
-                    while j > 1 && best[j - 1].1 > best[j - 2].1 {
-                        best.swap(j - 1, j - 2);
-                        j -= 1;
-                    }
+    // ---- Phase: perturbation logic ----
+    #[inline(never)]
+    fn perturb(
+        state: &mut SolutionState,
+        best_feasible_selected: &[bool],
+        rng: &mut SmallRng,
+        n: usize,
+        perturb_small_count: usize,
+        perturb_medium_count: usize,
+        p_small_perturb: u32,
+        p_medium_perturb: u32,
+        greedy_noise_low: f64,
+        greedy_noise_high: f64,
+        adj_offsets: &[usize],
+        adj_edges: &[(usize, i64)],
+        weights_i64: &[i64],
+        potential: &[f64],
+        candidates: &mut Vec<usize>,
+        max_weight_i64: i64,
+    ) -> f64 {
+        // Strategic oscillation perturbations:
+        // - With different probabilities, either revert to best and randomly flip a few,
+        //   or restart with a noisy greedy ordering to diversify the search.
+        let r = rng.gen_range(0..100);
+        if r < p_small_perturb {
+            for i in 0..n {
+                if state.selected[i] != best_feasible_selected[i] {
+                    flip(i, state, adj_offsets, adj_edges, weights_i64);
                 }
             }
-            best.into_iter().map(|(i, _)| i).collect()
-        }
-
-        /// GRASP-style randomized construction seeded by potential density; then expand by RCL additions.
-        fn construct_grasp<R: Rng>(&mut self, pot: &Vec<i64>, rng: &mut R, grasp_top_k: usize) {
-            self.clear();
-
-            // Choose a seed among top K by potential density
-            let k = (self.n / 10).max(20);
-            let mut order: Vec<usize> = (0..self.n).collect();
-            order.sort_by(|&a, &b| {
-                let da = (pot[a] as f64) / (self.weights[a] as f64);
-                let db = (pot[b] as f64) / (self.weights[b] as f64);
-                db.partial_cmp(&da).unwrap()
+            for _ in 0..perturb_small_count {
+                let i = rng.gen_range(0..n);
+                flip(i, state, adj_offsets, adj_edges, weights_i64);
+            }
+        } else if r < p_medium_perturb {
+            for i in 0..n {
+                if state.selected[i] != best_feasible_selected[i] {
+                    flip(i, state, adj_offsets, adj_edges, weights_i64);
+                }
+            }
+            let mut sel = Vec::new();
+            let mut unsel = Vec::new();
+            for i in 0..n {
+                if state.selected[i] { sel.push(i); } else { unsel.push(i); }
+            }
+            sel.shuffle(rng);
+            unsel.shuffle(rng);
+            for &i in sel.iter().take(perturb_medium_count) {
+                flip(i, state, adj_offsets, adj_edges, weights_i64);
+            }
+            for &i in unsel.iter().take(perturb_medium_count) {
+                flip(i, state, adj_offsets, adj_edges, weights_i64);
+            }
+        } else {
+            for i in 0..n {
+                if state.selected[i] {
+                    flip(i, state, adj_offsets, adj_edges, weights_i64);
+                }
+            }
+            let mut rand_pot = vec![0.0; n];
+            for i in 0..n {
+                rand_pot[i] = potential[i] * rng.gen_range(greedy_noise_low..greedy_noise_high);
+            }
+            candidates.sort_unstable_by(|&a, &b| {
+                rand_pot[b].partial_cmp(&rand_pot[a]).unwrap()
             });
-            let top = &order[..k.min(order.len())];
-            let seed = if !top.is_empty() {
-                top[rng.gen_range(0..top.len())]
+            for &i in candidates.iter() {
+                if state.weight + weights_i64[i] <= max_weight_i64 {
+                    flip(i, state, adj_offsets, adj_edges, weights_i64);
+                }
+            }
+        }
+
+        if state.score > 0 && max_weight_i64 > 0 {
+            (state.score as f64) / (max_weight_i64 as f64)
+        } else {
+            1.0
+        }
+    }
+
+    // ---- Phase: main tabu search loop ----
+    #[inline(never)]
+    fn tabu_search(
+        n: usize,
+        max_weight_i64: i64,
+        weights_i64: &[i64],
+        adj_offsets: &[usize],
+        adj_edges: &[(usize, i64)],
+        hp: &Hyperparameters,
+        rng: &mut SmallRng,
+        state: &mut SolutionState,
+        initial_alpha: f64,
+        save_solution: &dyn Fn(&Solution) -> Result<()>,
+        potential: &[f64],
+        candidates: &mut Vec<usize>,
+    ) -> (i64, Vec<bool>) {
+        // Standard 1-flip Tabu Search with adaptive penalty alpha (strategic oscillation).
+        // Selects best non-tabu flip by penalized fitness; aspiration allows tabu if new feasible best.
+        let mut best_feasible_score = state.score;
+        let mut best_feasible_selected = state.selected.clone();
+
+        let items: Vec<usize> = best_feasible_selected.iter().enumerate().filter_map(|(i, &b)| if b { Some(i) } else { None }).collect();
+        let _ = save_solution(&Solution { items });
+
+        let mut alpha = initial_alpha;
+        let alpha_factor = hp.alpha_factor;
+        let t_min = ((n as f64).sqrt() * hp.tabu_tenure_scale) as usize;
+        let t_max = t_min + ((n as f64).sqrt() * hp.tabu_tenure_scale) as usize / 2;
+        let stall_limit = (hp.stall_limit_numerator / n).max(hp.stall_limit_min);
+
+        let perturb_small_count = (n as f64 / hp.perturb_small_frac).max(2.0) as usize;
+        let perturb_medium_count = (n as f64 / hp.perturb_medium_frac).max(2.0) as usize;
+
+        let mut tabu_until = vec![0_usize; n];
+        let mut last_improve = 0;
+        let mut iter = 0;
+
+        loop {
+            iter += 1;
+
+            let mut best_flip = usize::MAX;
+            let mut best_fitness = f64::NEG_INFINITY;
+            let mut best_tabu_flip = usize::MAX;
+            let mut best_tabu_fitness = f64::NEG_INFINITY;
+
+            let current_weight = state.weight;
+            let current_score = state.score;
+
+            for i in 0..n {
+                let sign = state.selected_sign[i];
+                let new_weight = current_weight + weights_i64[i] * sign;
+                let new_score = current_score + state.contrib[i] * sign;
+
+                let fitness = new_score as f64 - new_weight as f64 * alpha;
+
+                if iter >= tabu_until[i] || (new_weight <= max_weight_i64 && new_score > best_feasible_score) {
+                    if fitness > best_fitness {
+                        best_fitness = fitness;
+                        best_flip = i;
+                    }
+                } else {
+                    if fitness > best_tabu_fitness {
+                        best_tabu_fitness = fitness;
+                        best_tabu_flip = i;
+                    }
+                }
+            }
+
+            let chosen_flip = if best_flip != usize::MAX {
+                best_flip
             } else {
-                rng.gen_range(0..self.n)
+                best_tabu_flip
             };
 
-            if self.weights[seed] <= self.capacity {
-                self.add_item(seed);
+            flip(chosen_flip, state, adj_offsets, adj_edges, weights_i64);
+            tabu_until[chosen_flip] = iter + rng.gen_range(t_min..=t_max);
+
+            if state.weight <= max_weight_i64 && state.score > best_feasible_score {
+                best_feasible_score = state.score;
+                best_feasible_selected.clone_from(&state.selected);
+                last_improve = iter;
+
+                let items: Vec<usize> = best_feasible_selected.iter().enumerate().filter_map(|(i, &b)| if b { Some(i) } else { None }).collect();
+                let _ = save_solution(&Solution { items });
+            }
+
+            if state.weight > max_weight_i64 {
+                alpha *= alpha_factor;
             } else {
-                return;
+                alpha /= alpha_factor;
+            }
+            alpha = alpha.clamp(0.0001, 1e9);
+
+            if iter - last_improve > stall_limit {
+                alpha = perturb(
+                    state,
+                    &best_feasible_selected,
+                    rng,
+                    n,
+                    perturb_small_count,
+                    perturb_medium_count,
+                    hp.p_small_perturb,
+                    hp.p_medium_perturb,
+                    hp.greedy_noise_low,
+                    hp.greedy_noise_high,
+                    adj_offsets,
+                    adj_edges,
+                    weights_i64,
+                    potential,
+                    candidates,
+                    max_weight_i64,
+                );
+                tabu_until.fill(0);
+                last_improve = iter;
+
+                if state.weight <= max_weight_i64 && state.score > best_feasible_score {
+                    best_feasible_score = state.score;
+                    best_feasible_selected.clone_from(&state.selected);
+                    let items: Vec<usize> = best_feasible_selected.iter().enumerate().filter_map(|(i, &b)| if b { Some(i) } else { None }).collect();
+                    let _ = save_solution(&Solution { items });
+                }
             }
 
-            // Iteratively add using RCL
-            loop {
-                let l = self.items.len();
-                let beta = if l < 3 { 0.1 } else if l < 8 { 0.6 } else { 0.92 };
-                let candidates = self.top_add_candidates(pot, grasp_top_k.max(1), beta);
-                if candidates.is_empty() {
-                    break;
-                }
-                let pick = if candidates.len() == 1 {
-                    candidates[0]
-                } else {
-                    candidates[rng.gen_range(0..candidates.len())]
-                };
-                let gain = self.gains[pick];
-                if gain > 0 || l < 4 {
-                    self.add_item(pick);
-                } else {
-                    break;
-                }
-            }
-        }
-
-        /// Greedy improvement: keep adding any positive marginal gain item by best density until capacity or no improvement.
-        fn greedy_improve_by_add(&mut self) -> bool {
-            let mut improved = false;
-            loop {
-                let cap_left = self.capacity - self.weight;
-                if cap_left == 0 {
-                    break;
-                }
-                let mut best_i = None;
-                let mut best_gain_per_w = 0.0f64;
-                let mut best_gain = 0i64;
-                for i in 0..self.n {
-                    if self.selected[i] {
-                        continue;
-                    }
-                    let w = self.weights[i];
-                    if w > cap_left {
-                        continue;
-                    }
-                    let gain = self.gains[i];
-                    if gain <= 0 {
-                        continue;
-                    }
-                    let dens = (gain as f64) / (w as f64);
-                    if dens > best_gain_per_w {
-                        best_gain_per_w = dens;
-                        best_gain = gain;
-                        best_i = Some(i);
-                    }
-                }
-                if let Some(i) = best_i {
-                    if best_gain > 0 {
-                        self.add_item(i);
-                        improved = true;
-                        continue;
-                    }
-                }
+            if iter >= hp.max_iters {
                 break;
             }
-            improved
         }
 
-        /// Sampled 1-1 swap: try replacing low-contribution selected items with better unselected items.
-        fn one_one_swap_improve<R: Rng>(
-            &mut self,
-            interactions: &Vec<Vec<i32>>,
-            rng: &mut R,
-            ls_selected_consider: usize,
-            ls_unselected_sample: usize,
-        ) -> bool {
-            if self.items.is_empty() {
-                return false;
-            }
-            // Prepare selected contributions
-            let mut selected_with_contr: Vec<(usize, i64, u32)> = self
-                .items
-                .iter()
-                .map(|&a| (a, self.gains[a], self.weights[a]))
-                .collect();
+        (best_feasible_score, best_feasible_selected)
+    }
 
-            selected_with_contr.sort_by(|&(_, ca, wa), &(_, cb, wb)| {
-                let da = (ca as f64) / (wa as f64);
-                let db = (cb as f64) / (wb as f64);
-                da.partial_cmp(&db).unwrap()
-            });
-
-            let consider_k = ls_selected_consider.min(selected_with_contr.len());
-            let mut best_delta = 0i64;
-            let mut best_pair: Option<(usize, usize)> = None;
-
-            for &(a, contr_a, wa) in selected_with_contr.iter().take(consider_k) {
-                let cap_after_remove = self.capacity - (self.weight - wa);
-                if cap_after_remove == 0 {
-                    continue;
-                }
-                // Feasible unselected items after removing a
-                let mut feasibles: Vec<usize> = Vec::new();
-                feasibles.reserve(self.n);
-                for i in 0..self.n {
-                    if self.selected[i] {
-                        continue;
-                    }
-                    if self.weights[i] <= cap_after_remove {
-                        feasibles.push(i);
-                    }
-                }
-                if feasibles.is_empty() {
-                    continue;
-                }
-                if feasibles.len() > ls_unselected_sample {
-                    feasibles.shuffle(rng);
-                    feasibles.truncate(ls_unselected_sample);
-                }
-
-                for &b in &feasibles {
-                    let inter_ab = interactions[a][b] as i64;
-                    let delta = -contr_a + (self.gains[b] - inter_ab);
-                    if delta > best_delta {
-                        best_delta = delta;
-                        best_pair = Some((a, b));
-                    }
+    // ---- Phase: polish / post-processing ----
+    #[inline(never)]
+    fn polish(
+        n: usize,
+        interaction_values: &[Vec<i32>],
+        adj_offsets: &[usize],
+        adj_edges: &[(usize, i64)],
+        weights_i64: &[i64],
+        max_weight_i64: i64,
+        max_swap_k: usize,
+        values: &[u32],
+        initial_selected: &[bool],
+    ) -> Vec<usize> {
+        // Fast path for large instances: avoid expensive swap-based search.
+        // Strategy: start from given selection, drop nonpositive contributors, then greedily add positive-gain items that fit.
+        if n >= 3000 {
+            let mut final_state = SolutionState::new(n, values);
+            for (i, &sel) in initial_selected.iter().enumerate() {
+                if sel {
+                    flip(i, &mut final_state, adj_offsets, adj_edges, weights_i64);
                 }
             }
-
-            if let Some((a, b)) = best_pair {
-                if best_delta > 0 {
-                    self.remove_item(a);
-                    self.add_item(b);
-                    return true;
+            for i in 0..n {
+                if final_state.selected[i] && final_state.contrib[i] <= 0 {
+                    flip(i, &mut final_state, adj_offsets, adj_edges, weights_i64);
                 }
             }
-            false
+            loop {
+                let mut best_i = usize::MAX;
+                let mut best_score = 0.0;
+                for i in 0..n {
+                    if !final_state.selected[i] && final_state.weight + weights_i64[i] <= max_weight_i64 && final_state.contrib[i] > 0 {
+                        let score = final_state.contrib[i] as f64 / weights_i64[i] as f64;
+                        if score > best_score {
+                            best_score = score;
+                            best_i = i;
+                        }
+                    }
+                }
+                if best_i == usize::MAX { break; }
+                flip(best_i, &mut final_state, adj_offsets, adj_edges, weights_i64);
+            }
+            return final_state.selected.iter().enumerate().filter_map(|(i, &b)| if b { Some(i) } else { None }).collect();
         }
 
-        /// Sampled 1-2 swap: remove one weak item and try adding two items that collectively fit and improve value.
-        fn one_two_swap_improve<R: Rng>(
-            &mut self,
-            interactions: &Vec<Vec<i32>>,
-            rng: &mut R,
-            ls_selected_consider: usize,
-            pair_samples: usize,
-        ) -> bool {
-            if self.items.len() < 1 {
-                return false;
+        // Optimized polish for n < 3000:
+        // - Maintain candidate lists (selected with smallest contrib; unselected with largest contrib)
+        // - Use select_nth_unstable_by to extract top-K prefixes, sort only the prefixes
+        // - Perform 1-1, 1-2, 2-1, 2-2 swap attempts on reduced candidate sets to cut quadratic work
+        let mut final_state = SolutionState::new(n, values);
+        for (i, &sel) in initial_selected.iter().enumerate() {
+            if sel {
+                flip(i, &mut final_state, adj_offsets, adj_edges, weights_i64);
             }
-            // Prepare worst contributors
-            let mut selected_with_contr: Vec<(usize, i64, u32)> = self
-                .items
-                .iter()
-                .map(|&a| (a, self.gains[a], self.weights[a]))
-                .collect();
-            selected_with_contr.sort_by(|&(_, ca, wa), &(_, cb, wb)| {
-                let da = (ca as f64) / (wa as f64);
-                let db = (cb as f64) / (wb as f64);
-                da.partial_cmp(&db).unwrap()
-            });
-            let consider_k = ls_selected_consider.min(selected_with_contr.len());
+        }
 
-            for &(a, contr_a, wa) in selected_with_contr.iter().take(consider_k) {
-                let cap_after_remove = self.capacity - (self.weight - wa);
-                if cap_after_remove < 2 {
-                    continue;
-                }
-                // Build a pool biased by gain density
-                let mut pool: Vec<usize> = Vec::new();
-                for i in 0..self.n {
-                    if self.selected[i] {
-                        continue;
-                    }
-                    if self.weights[i] < cap_after_remove {
-                        pool.push(i);
-                    }
-                }
-                if pool.len() < 2 {
-                    continue;
-                }
-                pool.sort_by(|&x, &y| {
-                    let dx = (self.gains[x] as f64) / (self.weights[x] as f64);
-                    let dy = (self.gains[y] as f64) / (self.weights[y] as f64);
-                    dy.partial_cmp(&dx).unwrap()
-                });
-                let keep = pool.len().min(250);
-                pool.truncate(keep);
+        let mut improved = true;
+        // Reusable buffers to reduce allocations
+        let mut sel: Vec<usize> = Vec::with_capacity(n);
+        let mut unsel: Vec<usize> = Vec::with_capacity(n);
 
-                let mut samples = 0usize;
-                while samples < pair_samples {
-                    if pool.len() < 2 {
+        while improved {
+            improved = false;
+
+            // Drop clearly non-positive contributors
+            for i in 0..n {
+                if final_state.selected[i] && final_state.contrib[i] <= 0 {
+                    flip(i, &mut final_state, adj_offsets, adj_edges, weights_i64);
+                    improved = true;
+                }
+            }
+
+            // Greedily add best positive gain per weight items until saturated
+            loop {
+                let mut best_i = usize::MAX;
+                let mut best_score = 0.0;
+                for i in 0..n {
+                    if !final_state.selected[i] && final_state.weight + weights_i64[i] <= max_weight_i64 && final_state.contrib[i] > 0 {
+                        let score = final_state.contrib[i] as f64 / weights_i64[i] as f64;
+                        if score > best_score {
+                            best_score = score;
+                            best_i = i;
+                        }
+                    }
+                }
+                if best_i == usize::MAX { break; }
+                flip(best_i, &mut final_state, adj_offsets, adj_edges, weights_i64);
+                improved = true;
+            }
+
+            // Build candidate lists
+            sel.clear();
+            unsel.clear();
+            for i in 0..n {
+                if final_state.selected[i] { sel.push(i); } else { unsel.push(i); }
+            }
+            if sel.is_empty() || unsel.is_empty() { break; }
+
+            // Candidate caps to reduce work while keeping high-quality options
+            // Larger caps for 1-1, smaller for higher-order swaps to avoid combinatorial explosion
+            let cap_11 = unsel.len().min(256);
+            let cap_11_sel = sel.len().min(256);
+
+            let cap_12_unsel = unsel.len().min(192);
+            let cap_12_sel = sel.len().min(192);
+
+            let cap_22_unsel = unsel.len().min(96);
+            let cap_22_sel = sel.len().min(96);
+
+            // Extract prefixes with select_nth_unstable_by (partition) then sort prefixes
+            // Unselected: descending by contrib
+            {
+                let k = cap_11.max(cap_12_unsel).max(cap_22_unsel);
+                let (pivot, _) = if k < unsel.len() {
+                    let (left, _, right) = unsel.select_nth_unstable_by(k, |&a, &b| final_state.contrib[b].cmp(&final_state.contrib[a]));
+                    (left, right)
+                } else {
+                    (&mut unsel[..], &mut [][..])
+                };
+                // Sort the top-k descending
+                let k = cap_11.max(cap_12_unsel).max(cap_22_unsel).min(unsel.len());
+                unsel[..k].sort_unstable_by(|&a, &b| final_state.contrib[b].cmp(&final_state.contrib[a]));
+            }
+            // Selected: ascending by contrib
+            {
+                let k = cap_11_sel.max(cap_12_sel).max(cap_22_sel);
+                let (pivot, _) = if k < sel.len() {
+                    let (left, _, right) = sel.select_nth_unstable_by(k, |&a, &b| final_state.contrib[a].cmp(&final_state.contrib[b]));
+                    (left, right)
+                } else {
+                    (&mut sel[..], &mut [][..])
+                };
+                let k = cap_11_sel.max(cap_12_sel).max(cap_22_sel).min(sel.len());
+                sel[..k].sort_unstable_by_key(|&i| final_state.contrib[i]);
+            }
+
+            let unsel_11_len = cap_11.min(unsel.len());
+            let sel_11_len = cap_11_sel.min(sel.len());
+            let us_11 = &unsel[..unsel_11_len];
+            let sl_11 = &sel[..sel_11_len];
+
+            // 1-for-1 swaps (attempted first)
+            'outer_1_1: for &i in sl_11 {
+                if final_state.contrib[us_11[0]] - final_state.contrib[i] < 0 {
+                    break;
+                }
+                let row_i = &interaction_values[i];
+                for &j in us_11 {
+                    let diff = final_state.contrib[j] - final_state.contrib[i];
+                    if diff < 0 { break; }
+                    let w_diff = weights_i64[j] - weights_i64[i];
+                    if final_state.weight + w_diff <= max_weight_i64 {
+                        let inter = row_i[j] as i64;
+                        let delta = diff - inter;
+                        if delta > 0 || (delta == 0 && w_diff < 0) {
+                            flip(i, &mut final_state, adj_offsets, adj_edges, weights_i64);
+                            flip(j, &mut final_state, adj_offsets, adj_edges, weights_i64);
+                            improved = true;
+                            break 'outer_1_1;
+                        }
+                    }
+                }
+            }
+
+            if !improved && max_swap_k >= 2 {
+                // Prepare prefixes for higher-order swaps
+                let unsel_12_len = cap_12_unsel.min(unsel.len());
+                let sel_12_len = cap_12_sel.min(sel.len());
+                let us_12 = &unsel[..unsel_12_len];
+                let sl_12 = &sel[..sel_12_len];
+
+                let max_unsel_contrib = final_state.contrib[us_12[0]];
+
+                // 1-for-2 swaps
+                'outer_1_2: for &i in sl_12 {
+                    if -final_state.contrib[i] + 2 * max_unsel_contrib + 100 < 0 {
                         break;
                     }
-                    let b_idx = rng.gen_range(0..pool.len());
-                    let mut c_idx = rng.gen_range(0..pool.len());
-                    if c_idx == b_idx {
-                        c_idx = (c_idx + 1) % pool.len();
-                    }
-                    let b = pool[b_idx];
-                    let c = pool[c_idx];
-                    let wsum = self.weights[b] + self.weights[c];
-                    if wsum > cap_after_remove {
-                        samples += 1;
-                        continue;
-                    }
+                    let row_i = &interaction_values[i];
+                    for (idx_j1, &j1) in us_12.iter().enumerate() {
+                        if -final_state.contrib[i] + 2 * final_state.contrib[j1] + 100 < 0 {
+                            break;
+                        }
+                        let base_diff = -final_state.contrib[i] + final_state.contrib[j1];
+                        let row_j1 = &interaction_values[j1];
 
-                    let inter_ab = interactions[a][b] as i64;
-                    let inter_ac = interactions[a][c] as i64;
-                    let inter_bc = interactions[b][c] as i64;
+                        for &j2 in us_12.iter().skip(idx_j1 + 1) {
+                            if base_diff + final_state.contrib[j2] + 100 < 0 {
+                                break;
+                            }
+                            let w_diff = weights_i64[j1] + weights_i64[j2] - weights_i64[i];
+                            if final_state.weight + w_diff <= max_weight_i64 {
+                                let inter_i_j1 = row_i[j1] as i64;
+                                let inter_i_j2 = row_i[j2] as i64;
+                                let inter_j1_j2 = row_j1[j2] as i64;
 
-                    // Removing a: -contr_a
-                    // Adding b: gains[b] - inter_ab (since a removed)
-                    // Adding c: gains[c] - inter_ac + inter_bc (gain between b and c counted once)
-                    let delta = -contr_a + (self.gains[b] - inter_ab) + (self.gains[c] - inter_ac + inter_bc);
-                    if delta > 0 {
-                        self.remove_item(a);
-                        self.add_item(b);
-                        self.add_item(c);
-                        return true;
+                                let delta = base_diff + final_state.contrib[j2]
+                                          + inter_j1_j2 - inter_i_j1 - inter_i_j2;
+                                if delta > 0 || (delta == 0 && w_diff < 0) {
+                                    flip(i, &mut final_state, adj_offsets, adj_edges, weights_i64);
+                                    flip(j1, &mut final_state, adj_offsets, adj_edges, weights_i64);
+                                    flip(j2, &mut final_state, adj_offsets, adj_edges, weights_i64);
+                                    improved = true;
+                                    break 'outer_1_2;
+                                }
+                            }
+                        }
                     }
+                }
 
-                    samples += 1;
+                // 2-for-1 swaps
+                if !improved {
+                    'outer_2_1: for (idx_i1, &i1) in sl_12.iter().enumerate() {
+                        if -2 * final_state.contrib[i1] + max_unsel_contrib + 100 < 0 {
+                            break;
+                        }
+                        let row_i1 = &interaction_values[i1];
+                        for &i2 in sl_12.iter().skip(idx_i1 + 1) {
+                            if -final_state.contrib[i1] - final_state.contrib[i2] + max_unsel_contrib + 100 < 0 {
+                                break;
+                            }
+                            let row_i2 = &interaction_values[i2];
+                            let inter_i1_i2 = row_i1[i2] as i64;
+                            let base_diff = -final_state.contrib[i1] - final_state.contrib[i2] + inter_i1_i2;
+
+                            for &j in us_12 {
+                                if final_state.contrib[j] + base_diff < 0 {
+                                    break;
+                                }
+                                let w_diff = weights_i64[j] - weights_i64[i1] - weights_i64[i2];
+                                if final_state.weight + w_diff <= max_weight_i64 {
+                                    let inter_i1_j = row_i1[j] as i64;
+                                    let inter_i2_j = row_i2[j] as i64;
+
+                                    let delta = final_state.contrib[j] + base_diff - inter_i1_j - inter_i2_j;
+
+                                    if delta > 0 || (delta == 0 && w_diff < 0) {
+                                        flip(i1, &mut final_state, adj_offsets, adj_edges, weights_i64);
+                                        flip(i2, &mut final_state, adj_offsets, adj_edges, weights_i64);
+                                        flip(j, &mut final_state, adj_offsets, adj_edges, weights_i64);
+                                        improved = true;
+                                        break 'outer_2_1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2-for-2 swaps
+                if !improved {
+                    let unsel_22_len = cap_22_unsel.min(unsel.len());
+                    let sel_22_len = cap_22_sel.min(sel.len());
+                    let us_22 = &unsel[..unsel_22_len];
+                    let sl_22 = &sel[..sel_22_len];
+
+                    let max_unsel_contrib_22 = final_state.contrib[us_22[0]];
+
+                    'outer_2_2: for (idx_i1, &i1) in sl_22.iter().enumerate() {
+                        if -2 * final_state.contrib[i1] + 2 * max_unsel_contrib_22 + 100 < 0 {
+                            break;
+                        }
+                        let row_i1 = &interaction_values[i1];
+                        for &i2 in sl_22.iter().skip(idx_i1 + 1) {
+                            if -final_state.contrib[i1] - final_state.contrib[i2] + 2 * max_unsel_contrib_22 + 100 < 0 {
+                                break;
+                            }
+                            let row_i2 = &interaction_values[i2];
+                            let inter_i1_i2 = row_i1[i2] as i64;
+                            let base_diff_i = -final_state.contrib[i1] - final_state.contrib[i2] + inter_i1_i2;
+
+                            for (idx_j1, &j1) in us_22.iter().enumerate() {
+                                if base_diff_i + 2 * final_state.contrib[j1] + 100 < 0 {
+                                    break;
+                                }
+                                let base_diff_j1 = base_diff_i + final_state.contrib[j1];
+                                let row_j1 = &interaction_values[j1];
+
+                                for &j2 in us_22.iter().skip(idx_j1 + 1) {
+                                    if base_diff_j1 + final_state.contrib[j2] + 100 < 0 {
+                                        break;
+                                    }
+
+                                    let w_diff = weights_i64[j1] + weights_i64[j2] - weights_i64[i1] - weights_i64[i2];
+                                    if final_state.weight + w_diff <= max_weight_i64 {
+                                        let inter_i1_j1 = row_i1[j1] as i64;
+                                        let inter_i1_j2 = row_i1[j2] as i64;
+                                        let inter_i2_j1 = row_i2[j1] as i64;
+                                        let inter_i2_j2 = row_i2[j2] as i64;
+                                        let inter_j1_j2 = row_j1[j2] as i64;
+
+                                        let delta = base_diff_j1 + final_state.contrib[j2]
+                                                  + inter_j1_j2
+                                                  - inter_i1_j1 - inter_i1_j2 - inter_i2_j1 - inter_i2_j2;
+
+                                        if delta > 0 || (delta == 0 && w_diff < 0) {
+                                            flip(i1, &mut final_state, adj_offsets, adj_edges, weights_i64);
+                                            flip(i2, &mut final_state, adj_offsets, adj_edges, weights_i64);
+                                            flip(j1, &mut final_state, adj_offsets, adj_edges, weights_i64);
+                                            flip(j2, &mut final_state, adj_offsets, adj_edges, weights_i64);
+                                            improved = true;
+                                            break 'outer_2_2;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            false
+        }
+
+        final_state.selected.iter().enumerate().filter_map(|(i, &b)| if b { Some(i) } else { None }).collect()
+    }
+
+    struct SolutionState {
+        selected: Vec<bool>,
+        selected_sign: Vec<i64>,
+        contrib: Vec<i64>,
+        weight: i64,
+        score: i64,
+    }
+
+    impl SolutionState {
+        fn new(n: usize, values: &[u32]) -> Self {
+            Self {
+                selected: vec![false; n],
+                selected_sign: vec![1; n],
+                contrib: values.iter().map(|&v| v as i64).collect(),
+                weight: 0,
+                score: 0,
+            }
         }
     }
 
-    /// If state's value is best so far, save solution and update trackers.
-    fn maybe_save(
-        save_solution: &dyn Fn(&Solution) -> Result<()>,
-        state: &State<'_>,
-        best_value: &mut i64,
-        best_items: &mut Vec<usize>,
-    ) -> Result<()> {
-        if state.value > *best_value {
-            *best_value = state.value;
-            *best_items = state.items.clone();
-            save_solution(&Solution {
-                items: best_items.clone(),
-            })?;
+    #[inline]
+    fn flip(
+        i: usize,
+        state: &mut SolutionState,
+        adj_offsets: &[usize],
+        adj_edges: &[(usize, i64)],
+        weights: &[i64],
+    ) {
+        // Incremental flip update:
+        // - Toggle selection and update sign
+        // - Update weight and score using cached contrib
+        // - Update neighbor contribs via adjacency list
+        state.selected[i] = !state.selected[i];
+        state.selected_sign[i] = -state.selected_sign[i];
+        let sign = -state.selected_sign[i]; // 1 if selected, -1 if removed
+        state.weight += weights[i] * sign;
+
+        let start = adj_offsets[i];
+        let end = adj_offsets[i + 1];
+
+        if sign == 1 {
+            state.score += state.contrib[i];
+            for k in start..end {
+                let (j, w) = adj_edges[k];
+                state.contrib[j] += w;
+            }
+        } else {
+            for k in start..end {
+                let (j, w) = adj_edges[k];
+                state.contrib[j] -= w;
+            }
+            state.score -= state.contrib[i];
         }
-        Ok(())
     }
 
-    let hp = parse_hyperparameters(&_hyperparameters);
+    let hyperparameters = Hyperparameters::initialize(hyperparameters);
 
-    let n = challenge.num_items;
+    let n = challenge.values.len();
+    let max_weight = challenge.max_weight;
     let weights = &challenge.weights;
-    let capacity = challenge.max_weight;
-    let interactions = &challenge.interaction_values;
-
-    // Precompute sparse adjacency and potentials
-    let adj = build_adjacency(interactions);
-    let pot = compute_potentials(&adj);
-
-    // RNG seeded by challenge
     let mut rng = SmallRng::from_seed(challenge.seed);
 
-    // Time management
-    let start_time = Instant::now();
-    let time_limit = Duration::from_millis(29_500);
+    // Build flat adjacency list for fast interaction lookups
+    let (adj_offsets, adj_edges) = build_adjacency_list(n, &challenge.interaction_values);
 
-    // Global best trackers
-    let mut best_items: Vec<usize> = Vec::new();
-    let mut best_value: i64 = -1;
+    let weights_i64: Vec<i64> = weights.iter().map(|&w| w as i64).collect();
+    let max_weight_i64 = max_weight as i64;
+    let mut state = SolutionState::new(n, &challenge.values);
 
-    // Multi-start construction + local search
-    let max_restarts = hp.restarts.max(1);
-    let mut state = State::new(weights, &adj, capacity);
+    // Greedy initialization based on potential density
+    let (potential, mut candidates) = greedy_init(
+        n,
+        &challenge.values,
+        &weights_i64,
+        max_weight_i64,
+        &adj_offsets,
+        &adj_edges,
+        &mut state,
+    );
 
-    let mut rest = 0usize;
-    while rest < max_restarts {
-        if start_time.elapsed() >= time_limit {
-            break;
-        }
-
-        // GRASP construct with a randomized seed and RCL additions
-        state.construct_grasp(&pot, &mut rng, hp.grasp_top_k);
-
-        // Greedy add improvements
-        state.greedy_improve_by_add();
-        // Save if best
-        maybe_save(save_solution, &state, &mut best_value, &mut best_items)?;
-
-        // Local search: iterative improvement with add, 1-1 swap, 1-2 swap, LNS and shaking
-        let mut iter = 0usize;
-        let mut no_improve_iters = 0usize;
-        while iter < hp.ls_iterations {
-            if start_time.elapsed() >= time_limit {
-                break;
-            }
-            let mut improved = false;
-
-            // Cheap adds
-            if state.greedy_improve_by_add() {
-                improved = true;
-                no_improve_iters = 0;
-                maybe_save(save_solution, &state, &mut best_value, &mut best_items)?;
-                if start_time.elapsed() >= time_limit {
-                    break;
-                }
-            }
-
-            // 1-1 swap
-            if state.one_one_swap_improve(interactions, &mut rng, hp.ls_selected_consider, hp.ls_unselected_sample) {
-                improved = true;
-                no_improve_iters = 0;
-                maybe_save(save_solution, &state, &mut best_value, &mut best_items)?;
-            }
-
-            // 1-2 swap
-            if !improved {
-                if state.one_two_swap_improve(interactions, &mut rng, hp.ls_selected_consider, hp.two_add_pair_samples) {
-                    improved = true;
-                    no_improve_iters = 0;
-                    maybe_save(save_solution, &state, &mut best_value, &mut best_items)?;
-                }
-            }
-
-            // LNS kick if stuck: drop several worst items and refill greedily
-            if !improved && state.items.len() > 3 && hp.lns_drop_k > 0 {
-                let mut tmp = State::new(weights, &adj, capacity);
-                // Clone current state
-                tmp.selected.copy_from_slice(&state.selected);
-                tmp.pos.copy_from_slice(&state.pos);
-                tmp.items = state.items.clone();
-                tmp.weight = state.weight;
-                tmp.value = state.value;
-                tmp.gains.copy_from_slice(&state.gains);
-
-                // Identify worst contributors by contribution density
-                let mut contrs: Vec<(usize, f64)> = tmp
-                    .items
-                    .iter()
-                    .map(|&a| {
-                        let c = tmp.gains[a] as f64 / (tmp.weights[a] as f64);
-                        (a, c)
-                    })
-                    .collect();
-                contrs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-                let drop_max = hp.lns_drop_k.min(contrs.len()).max(1);
-                let k = if drop_max >= 3 { rng.gen_range(3..=drop_max) } else { drop_max };
-                for i in 0..k {
-                    let a = contrs[i].0;
-                    if tmp.selected[a] {
-                        tmp.remove_item(a);
-                    }
-                }
-                // Refill greedily
-                tmp.greedy_improve_by_add();
-
-                if tmp.value > state.value {
-                    state = tmp;
-                    improved = true;
-                    no_improve_iters = 0;
-                    maybe_save(save_solution, &state, &mut best_value, &mut best_items)?;
-                }
-            }
-
-            // Small random shake if still stuck
-            if !improved {
-                no_improve_iters += 1;
-                if no_improve_iters >= 10 && state.items.len() > 5 {
-                    let shake_k = 2usize.min(state.items.len() - 1);
-                    for _ in 0..shake_k {
-                        let idx = rng.gen_range(0..state.items.len());
-                        let a = state.items[idx];
-                        state.remove_item(a);
-                    }
-                    state.greedy_improve_by_add();
-                    maybe_save(save_solution, &state, &mut best_value, &mut best_items)?;
-                    no_improve_iters = 0;
-                } else {
-                    // allow some stagnation iterations; if no improvement quickly, break
-                    if no_improve_iters >= 3 {
-                        break;
-                    }
-                }
-            } else {
-                no_improve_iters = 0;
-            }
-            iter += 1;
-        }
-
-        maybe_save(save_solution, &state, &mut best_value, &mut best_items)?;
-        rest += 1;
-    }
-
-    // Fallback: ensure at least some feasible solution is saved
-    let selected: Vec<usize> = if best_items.is_empty() {
-        // Light greedy by potential density for fallback
-        let mut order: Vec<usize> = (0..n).collect();
-        let pot_dense = compute_potentials(&adj);
-        order.sort_by(|&a, &b| {
-            let da = (pot_dense[a] as f64) / (weights[a] as f64);
-            let db = (pot_dense[b] as f64) / (weights[b] as f64);
-            db.partial_cmp(&da).unwrap()
-        });
-        let mut total_weight: u32 = 0;
-        let mut fallback: Vec<usize> = Vec::new();
-        for i in order {
-            if total_weight + weights[i] <= capacity {
-                fallback.push(i);
-                total_weight += weights[i];
-            }
-        }
-        // Save fallback immediately
-        save_solution(&Solution { items: fallback.clone() })?;
-        fallback
+    let initial_alpha = if state.score > 0 && max_weight > 0 {
+        (state.score as f64) / (max_weight as f64)
     } else {
-        best_items.clone()
+        1.0
     };
+
+    let (_best_feasible_score, best_feasible_selected) = tabu_search(
+        n,
+        max_weight_i64,
+        &weights_i64,
+        &adj_offsets,
+        &adj_edges,
+        &hyperparameters,
+        &mut rng,
+        &mut state,
+        initial_alpha,
+        save_solution,
+        &potential,
+        &mut candidates,
+    );
+
+    let selected = polish(
+        n,
+        &challenge.interaction_values,
+        &adj_offsets,
+        &adj_edges,
+        &weights_i64,
+        max_weight_i64,
+        hyperparameters.max_swap_k,
+        &challenge.values,
+        &best_feasible_selected,
+    );
     // EVOLVE-BLOCK-END
 
     save_solution(&Solution { items: selected })?;

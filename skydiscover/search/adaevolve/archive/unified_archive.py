@@ -90,6 +90,9 @@ class UnifiedArchive:
         self._parents: Dict[str, List[str]] = {}
         self._children: Dict[str, List[str]] = defaultdict(list)
 
+        # Rejected attempt tracking (for hill-climber context)
+        self._rejected_children: Dict[str, List[Program]] = defaultdict(list)
+
         # Caches (invalidated on changes)
         self._elite_scores: Dict[str, float] = {}
         self._novelty_scores: Dict[str, float] = {}
@@ -137,6 +140,30 @@ class UnifiedArchive:
             self._track_genealogy(program)
             logger.debug(f"Added {program.id[:8]} (under capacity)")
             return True
+
+        # Special case: hill-climber mode (max_size == 1) — bypass protection logic
+        if self.config.max_size == 1:
+            existing_id = next(iter(self._programs))
+            new_fitness = self._get_fitness(program)
+            old_fitness = self._get_fitness(self._programs[existing_id])
+            if new_fitness > old_fitness:
+                self._evict(existing_id)
+                self._insert(program)
+                self._track_genealogy(program)
+                logger.debug(
+                    f"Replaced {existing_id[:8]} with {program.id[:8]} "
+                    f"(hill-climber: {old_fitness:.4f} → {new_fitness:.4f})"
+                )
+                return True
+            parent_id = getattr(program, "parent_id", None)
+            if parent_id is not None:
+                self._rejected_children[parent_id].append(program)
+                self._rejected_children[parent_id] = self._rejected_children[parent_id][-6:]
+            logger.debug(
+                f"Rejected {program.id[:8]} "
+                f"(hill-climber: {new_fitness:.4f} <= {old_fitness:.4f})"
+            )
+            return False
 
         # Case 2: At capacity - find eviction candidate
         self._ensure_cache_valid()
@@ -711,6 +738,10 @@ class UnifiedArchive:
         """Get all children of a program (for sibling context)."""
         child_ids = self._children.get(program_id, [])
         return [self._programs[cid] for cid in child_ids if cid in self._programs]
+
+    def get_rejected_children(self, program_id: str, limit: int = 6) -> List[Program]:
+        """Get rejected mutation attempts from this parent (most recent last)."""
+        return self._rejected_children.get(program_id, [])[-limit:]
 
     def get_parents(self, program_id: str) -> List[Program]:
         """Get parents of a program."""

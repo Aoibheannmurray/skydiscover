@@ -111,6 +111,8 @@ class ContextBuilderConfig:
 
     suggest_simplification_after_chars: Optional[int] = 500
     num_previous_attempts: int = 3
+    stagnation_window: int = 4  # iterations without improvement before stagnation message
+    show_cpu_profile: bool = True  # whether to include the CPU breakdown in the runtime profile
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -304,6 +306,7 @@ class EvaluatorConfig:
     is_image_mode: bool = False
 
     timeout: int = 360
+    time_limit: Optional[int] = None  # per-seed wall-clock budget shown in prompts
     max_retries: int = 3
 
     # Evaluation strategies

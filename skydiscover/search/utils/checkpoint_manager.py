@@ -188,6 +188,3 @@ class CheckpointManager:
                     f.write(prompt.get("system", "") + "\n\n")
                     f.write("--- USER ---\n\n")
                     f.write(prompt.get("user", "") + "\n\n")
-                    for i, response in enumerate(prompt.get("responses", []), 1):
-                        f.write(f"--- RESPONSE {i} ---\n\n")
-                        f.write(response + "\n\n")

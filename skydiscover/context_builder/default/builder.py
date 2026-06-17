@@ -118,12 +118,7 @@ class DefaultContextBuilder(ContextBuilder):
         if context.get("errors"):
             other_context_section += self._format_failed_attempts(context["errors"], language)
 
-        evaluator_timeout = getattr(self.config.evaluator, "timeout", None)
-        timeout_warning = (
-            f"- Time limit: Programs should complete execution within {evaluator_timeout} seconds; otherwise, they will timeout."
-            if evaluator_timeout
-            else ""
-        )
+        timeout_warning = ""
 
         user_template_key = self._select_template_key(
             language, diff_based_generation, has_current_program
@@ -197,29 +192,9 @@ class DefaultContextBuilder(ContextBuilder):
         solution = prog_attr(program, "solution")
         metrics = prog_attr(program, "metrics", {})
 
-        lines = ["# Current Solution\n"]
+        lines = []
         if info:
             lines.append(f"\n{info}\n")
-
-        lines.append("\n## Program Information\n")
-        if metrics:
-            combined = metrics.get("combined_score")
-            if combined is not None and isinstance(combined, (int, float)):
-                lines.append(f"combined_score: {combined:.4f}\n")
-
-            error = metrics.get("error")
-            if error:
-                lines.append(f"error: {error}\n")
-
-            other_metrics = _filter_other_metrics(metrics)
-            if other_metrics:
-                lines.append("Score breakdown:")
-                for key, value in other_metrics.items():
-                    if isinstance(value, float):
-                        lines.append(f"\n  - {key}: {value:.4f}")
-                    elif isinstance(value, (int, str, bool)):
-                        lines.append(f"\n  - {key}: {value}")
-                lines.append("\n")
 
         if language != "image":
             lines.append(f"\n```{language}\n{solution}\n```\n")
@@ -258,14 +233,14 @@ class DefaultContextBuilder(ContextBuilder):
 
             if current_score > prev_score:
                 improvement_areas.append(
-                    f"Combined score improved: {prev_score:.4f} → {current_score:.4f}"
+                    f"Combined score improved: {prev_score:.6f} → {current_score:.6f}"
                 )
             elif current_score < prev_score:
                 improvement_areas.append(
-                    f"Combined score declined: {prev_score:.4f} → {current_score:.4f}. Consider revising recent changes."
+                    f"Combined score declined: {prev_score:.6f} → {current_score:.6f}. Consider revising recent changes."
                 )
             elif abs(current_score - prev_score) < 1e-6:
-                improvement_areas.append(f"Combined score unchanged at {current_score:.4f}")
+                improvement_areas.append(f"Combined score unchanged at {current_score:.6f}")
 
         threshold = self.context_config.suggest_simplification_after_chars
         if threshold and len(current_program) > threshold:
@@ -290,7 +265,7 @@ class DefaultContextBuilder(ContextBuilder):
 
         combined = metrics.get("combined_score") if metrics else None
         if combined is not None and isinstance(combined, (int, float)):
-            lines.append(f"### Program {index} (combined_score: {combined:.4f})\n")
+            lines.append(f"### Program {index} (combined_score: {combined:.6f})\n")
         else:
             lines.append(f"### Program {index}\n")
 
@@ -299,12 +274,18 @@ class DefaultContextBuilder(ContextBuilder):
             if error:
                 lines.append(f"- error: {error}\n")
 
-            other_metrics = _filter_other_metrics(metrics)
+            _binary_metrics = {"program_successfully_compiles", "produces_valid_solutions"}
+            other_metrics = {
+                k: v for k, v in _filter_other_metrics(metrics).items()
+                if not (k in _binary_metrics and v == 1.0)
+            }
             if other_metrics:
                 lines.append("Score breakdown:")
                 for key, value in other_metrics.items():
-                    if isinstance(value, float):
-                        lines.append(f"  - {key}: {value:.4f}")
+                    if key == "time_percentage" and isinstance(value, float):
+                        lines.append(f"  - {key}: {value:.1f}%")
+                    elif isinstance(value, float):
+                        lines.append(f"  - {key}: {value:.6f}")
                     elif isinstance(value, (int, str, bool)):
                         lines.append(f"  - {key}: {value}")
                 lines.append("\n")
@@ -380,7 +361,7 @@ class DefaultContextBuilder(ContextBuilder):
     ) -> str:
         """Format top N previous attempts with their changes, metrics, and outcome."""
         if not previous_programs:
-            return "No previous attempts yet."
+            return ""
 
         try:
             previous_attempt_template = self.template_manager.get_template("previous_attempt")
@@ -405,7 +386,7 @@ class DefaultContextBuilder(ContextBuilder):
             for name, value in metrics.items():
                 if isinstance(value, (int, float)):
                     try:
-                        performance_parts.append(f"{name}: {value:.4f}")
+                        performance_parts.append(f"{name}: {value:.6f}")
                     except (ValueError, TypeError):
                         performance_parts.append(f"{name}: {value}")
                 else:
@@ -425,7 +406,9 @@ class DefaultContextBuilder(ContextBuilder):
                 + "\n\n"
             )
 
-        return "".join(lines)
+        if not lines:
+            return ""
+        return "# Program Generation History\n## Previous Attempts\n\n" + "".join(lines)
 
     @staticmethod
     def _determine_outcome(program_metrics: Dict[str, Any], parent_metrics: Dict[str, Any]) -> str:
@@ -447,19 +430,25 @@ class DefaultContextBuilder(ContextBuilder):
         lines = []
         combined_score = metrics.get("combined_score")
         if combined_score is not None:
-            lines.append(f"- combined_score: {combined_score:.4f}")
+            lines.append(f"- combined_score: {combined_score:.6f}")
 
         error = metrics.get("error")
         if error:
             lines.append(f"- error: {error}")
 
-        other_metrics = _filter_other_metrics(metrics)
+        _binary_metrics = {"program_successfully_compiles", "produces_valid_solutions"}
+        other_metrics = {
+            k: v for k, v in _filter_other_metrics(metrics).items()
+            if not (k in _binary_metrics and v == 1.0)
+        }
         if other_metrics:
             lines.append("")
             lines.append("Metrics:")
             for key, value in other_metrics.items():
-                if isinstance(value, float):
-                    lines.append(f"  - {key}: {value:.4f}")
+                if key == "time_percentage" and isinstance(value, float):
+                    lines.append(f"  - {key}: {value:.1f}%")
+                elif isinstance(value, float):
+                    lines.append(f"  - {key}: {value:.6f}")
                 elif isinstance(value, (int, str, bool)):
                     lines.append(f"  - {key}: {value}")
 
