@@ -176,7 +176,7 @@ def _make_result(
 
 
 def evaluate_stage1(program_path: str) -> EvaluationResult:
-    """Stage 1: compile only. Returns combined_score=0 on failure."""
+    """Stage 1: compile only. Returns combined_score=-1.0 on failure."""
     _stage_cache.clear()
     _stage_cache.update({"qualities": [], "times": [], "num_timeouts": 0, "num_failures": 0})
 
@@ -186,7 +186,7 @@ def evaluate_stage1(program_path: str) -> EvaluationResult:
         logger.info("Stage 1 (compile): FAILED")
         return EvaluationResult(
             metrics={
-                "combined_score": 0.0, "std_btb": 0.0, "avg_time": 0.0,
+                "combined_score": -1.0, "std_btb": 0.0, "avg_time": 0.0,
                 "num_timeouts": 0.0, "num_failures": 0.0, "compile_failure": 1.0,
             },
             artifacts={"stderr": build_stderr} if build_stderr else {},
@@ -252,7 +252,7 @@ def evaluate(program_path: str) -> EvaluationResult:
     if not build_success:
         return EvaluationResult(
             metrics={
-                "combined_score": 0.0, "std_btb": 0.0, "avg_time": 0.0,
+                "combined_score": -1.0, "std_btb": 0.0, "avg_time": 0.0,
                 "num_timeouts": 0.0, "num_failures": 0.0, "compile_failure": 1.0,
             },
             artifacts={"stderr": build_stderr} if build_stderr else {},

@@ -18,7 +18,7 @@ RESUME_FROM_CHECKPOINT="${2:-}"
 # Map user-facing challenge name to subdir and tig-challenges names
 case "${CHALLENGE}" in
   knapsack)           CHALLENGE_SUBDIR="quadratic_knapsack";    TIG_CHALLENGE="knapsack";        TIG_TRACK="n_items=1000,budget=25" ;;
-  satisfiability)     CHALLENGE_SUBDIR="boolean_satisfiability"; TIG_CHALLENGE="satisfiability";  TIG_TRACK="n_vars=500,ratio=4200" ;;
+  satisfiability)     CHALLENGE_SUBDIR="boolean_satisfiability"; TIG_CHALLENGE="satisfiability";  TIG_TRACK="n_vars=100000,ratio=4150" ;;
   vehicle_routing)    CHALLENGE_SUBDIR="vehicle_routing";        TIG_CHALLENGE="vehicle_routing"; TIG_TRACK="n_nodes=600" ;;
   job_scheduling)     CHALLENGE_SUBDIR="job_shop_scheduling";    TIG_CHALLENGE="job_scheduling";  TIG_TRACK="n=50,s=flow_shop" ;;
   *)                  CHALLENGE_SUBDIR="${CHALLENGE}";            TIG_CHALLENGE="${CHALLENGE}";    TIG_TRACK="" ;;

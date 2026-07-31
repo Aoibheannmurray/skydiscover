@@ -18,7 +18,7 @@ TIG_CHALLENGES_DIR = os.path.abspath(os.path.join(_EXAMPLE_ROOT, "../../..", "ti
 TIG_CHALLENGE_NAME = "knapsack"
 TRACK_ID = "n_items=1000,budget=25"
 
-NUM_SEEDS = 50
+NUM_SEEDS = 100
 TIMEOUT = 30
 BUILD_TIMEOUT = 60
 
@@ -150,6 +150,7 @@ def _make_result(
 ) -> EvaluationResult:
     if qualities:
         avg_btb = sum(qualities) / len(qualities)
+        combined_score = avg_btb
         variance = sum((q - avg_btb) ** 2 for q in qualities) / len(qualities)
         std_btb = math.sqrt(variance)
     else:
@@ -159,13 +160,13 @@ def _make_result(
     avg_time = sum(times) / len(times) if times else 0.0
 
     logger.info(
-        f"Evaluation: combined_score={avg_btb:.6f}, std_btb={std_btb:.6f}, "
+        f"Evaluation: combined_score={combined_score:.6f}, std_btb={std_btb:.6f}, "
         f"avg_time={avg_time:.2f}s, num_timeouts={num_timeouts}, num_failures={num_failures}"
     )
 
     return EvaluationResult(
         metrics={
-            "combined_score": float(avg_btb),
+            "combined_score": float(combined_score),
             "std_btb": float(std_btb),
             "avg_time": float(avg_time),
             "num_timeouts": float(num_timeouts),
@@ -176,7 +177,7 @@ def _make_result(
 
 
 def evaluate_stage1(program_path: str) -> EvaluationResult:
-    """Stage 1: compile only. Returns combined_score=0 on failure."""
+    """Stage 1: compile only. Returns combined_score=-1.0 on failure."""
     _stage_cache.clear()
     _stage_cache.update({"qualities": [], "times": [], "num_timeouts": 0, "num_failures": 0})
 
@@ -186,7 +187,7 @@ def evaluate_stage1(program_path: str) -> EvaluationResult:
         logger.info("Stage 1 (compile): FAILED")
         return EvaluationResult(
             metrics={
-                "combined_score": 0.0, "std_btb": 0.0, "avg_time": 0.0,
+                "combined_score": -1.0, "std_btb": 0.0, "avg_time": 0.0,
                 "num_timeouts": 0.0, "num_failures": 0.0, "compile_failure": 1.0,
             },
             artifacts={"stderr": build_stderr} if build_stderr else {},
@@ -252,7 +253,7 @@ def evaluate(program_path: str) -> EvaluationResult:
     if not build_success:
         return EvaluationResult(
             metrics={
-                "combined_score": 0.0, "std_btb": 0.0, "avg_time": 0.0,
+                "combined_score": -1.0, "std_btb": 0.0, "avg_time": 0.0,
                 "num_timeouts": 0.0, "num_failures": 0.0, "compile_failure": 1.0,
             },
             artifacts={"stderr": build_stderr} if build_stderr else {},
