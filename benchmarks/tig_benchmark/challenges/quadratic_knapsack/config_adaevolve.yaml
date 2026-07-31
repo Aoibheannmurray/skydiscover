@@ -305,7 +305,7 @@ evaluator:
   timeout: 360
   max_retries: 3
   cascade_evaluation: true
-  cascade_thresholds: [0.3, 0.6]
+  cascade_thresholds: [0.04]
 
 # Generation settings
 diff_based_generation: true

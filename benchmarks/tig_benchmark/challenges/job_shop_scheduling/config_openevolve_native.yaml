@@ -12,21 +12,21 @@
   #     -s openevolve_native -m gpt-5-mini -i 100
 
 # General settings
-max_iterations: 2
+max_iterations: 150
 checkpoint_interval: 10
 log_level: "INFO"
 
 # LLM configuration
 llm:
-  models:
-    - name: "gpt-5"
-      weight: 1.0
-  api_base: "https://api.openai.com/v1"
-    # To use Gemini: comment out models + api_base above, uncomment below
   # models:
-  #   - name: "gemini-3.1-pro-preview"
-  # api_base: "https://generativelanguage.googleapis.com/v1beta/openai/"
-  # api_key: ${GEMINI_API_KEY}
+  #   - name: "gpt-5"
+  #     weight: 1.0
+  # api_base: "https://api.openai.com/v1"
+    # To use Gemini: comment out models + api_base above, uncomment below
+  models:
+    - name: "gemini-3.1-pro-preview"
+  api_base: "https://generativelanguage.googleapis.com/v1beta/openai/"
+  api_key: ${GEMINI_API_KEY}
   temperature: 0.7
   top_p: 0.95
   max_tokens: 32000

@@ -23,7 +23,7 @@ export OPENAI_API_KEY="your-key"
 skydiscover-run \
   challenges/job_shop_scheduling/initial_program.rs \
   challenges/job_shop_scheduling/evaluator.py \
-  -c challenges/job_shop_scheduling/config.yaml
+  -c challenges/job_shop_scheduling/config_evox.yaml
 
 # Or use the convenience script
 bash run.sh job_scheduling

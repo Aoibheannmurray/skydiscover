@@ -8,26 +8,26 @@
 #   and fill in the system_message with your problem description.
 
 # General settings
-max_iterations: 100
+max_iterations: 300
 checkpoint_interval: 10
 log_level: "INFO"
 random_seed: 42
 
 # LLM configuration
 llm:
-  models:
-    - name: "gpt-5"
-      weight: 1.0
-  api_base: "https://api.openai.com/v1"
+  # models:
+  #   - name: "gpt-5"
+  #     weight: 1.0
+  # api_base: "https://api.openai.com/v1"
   temperature: 0.7
   top_p: 0.95
   max_tokens: 32000
   timeout: 600
   # To use Gemini: comment out models + api_base above, uncomment below
-  # models:
-  #   - name: "gemini-3-pro-preview"
-  # api_base: "https://generativelanguage.googleapis.com/v1beta/openai/"
-  # api_key: ${GEMINI_API_KEY}
+  models:
+    - name: "gemini-3.1-pro-preview"
+  api_base: "https://generativelanguage.googleapis.com/v1beta/openai/"
+  api_key: ${GEMINI_API_KEY}
 
 # Search configuration
 search:
@@ -80,16 +80,34 @@ prompt:
     SECTION 2: EVALUATION CRITERIA
     ═══════════════════════════════════════════════════════════════════════════════
 
-    PRIMARY METRICS (what you're optimizing):
-    1. **performance_score**: Solution quality relative to best known (MAXIMIZE)
-    2. **speed_score**: Algorithm runtime efficiency (MAXIMIZE)
-    3. **combined_score** = performance_score (PRIMARY OBJECTIVE)
+    EVALUATION TRACKS:
+    Your algorithm is evaluated across 5 tracks with different problem sizes and budgets:
+      1. n_items=1000, budget=10
+      2. n_items=1000, budget=25
+      3. n_items=1000, budget=5
+      4. n_items=5000, budget=10
+      5. n_items=5000, budget=25
+    Each track runs 20 seeds. Your algorithm must handle all combinations.
 
-    BENCHMARK TARGET: Beat state-of-the-art combined_score = 1.0
+    PRIMARY METRIC (what you're optimizing):
+    - **combined_score**: Average of per-track scores across all 5 tracks (MAXIMIZE)
+      Each track's score = mean(quality_i / 1,000,000 for each instance i in that track)
+      Set to -1.0 if ANY instance in ANY track fails to produce a valid solution.
 
-    SECONDARY CONSIDERATIONS:
-    - Memory usage: Keep reasonable (prefer accuracy over memory savings)
-    - Robustness: Handle edge cases gracefully (empty knapsack, single item, very tight budgets)
+    SECONDARY METRICS (diagnostic, not directly optimized):
+    - **score_<track>**: Per-track average quality (e.g. score_n_items1000_budget10)
+    - **std_<track>**: Per-track standard deviation of quality scores
+    - **avg_time**: Average wall-clock time per instance across all tracks (seconds)
+    - **num_timeouts**: Total instances that exceeded the time limit across all tracks
+    - **num_failures**: Total instances that produced no valid solution across all tracks
+    - **compile_failure**: 1.0 if the code failed to compile, 0.0 otherwise
+
+    CASCADE EVALUATION (3-stage):
+    - Stage 1: Compile, then run 1 seed per track (5 total). Advance to stage 2 if combined_score > threshold
+    - Stage 2: Run all 20 seeds per track (100 total). Final combined_score reported.
+
+    CRITICAL: A single failed instance in ANY track sets combined_score = -1.0.
+    Every instance across all tracks MUST produce a valid, feasible solution.
 
     ═══════════════════════════════════════════════════════════════════════════════
     SECTION 3: CODE CONSTRAINTS
@@ -151,7 +169,7 @@ prompt:
     marginal value depends on what else is selected — ratio heuristics are weak.
 
     Generate a feasible solution immediately and save it. Then combine any of the
-    following strategies to improve it, saving on every improvement:
+    following strategies to improve it, saving on every improvement (using save_solution):
 
     CONSTRUCTION:
     - Multi-start with diverse heuristics (forward greedy insertion, backward
@@ -192,7 +210,7 @@ prompt:
     SECTION 6: PERFORMANCE GUIDELINES
     ═══════════════════════════════════════════════════════════════════════════════
 
-    - Save a greedy baseline IMMEDIATELY before any refinement.
+    - Save a greedy baseline IMMEDIATELY before any refinement using save_solution.
     - Maintain incremental contrib arrays — O(n) per move, not O(n²).
     - Vec<bool> for O(1) membership; weight-binned groups for fast swap lookup.
     - Detect instance characteristics at startup (density, budget tightness,
@@ -242,16 +260,16 @@ prompt:
       1. Feasibility (never violate weight constraint)
       2. Solution quality (maximize interaction value)
       3. Stability (consistent performance across instances)
-      4. Runtime efficiency (leave headroom for more iterations)
+      4. Runtime efficiency 
 
     Output ONLY valid Rust source code.
 
 # Evaluator configuration
 evaluator:
-  timeout: 360
+  timeout: 60000
   max_retries: 3
   cascade_evaluation: true
-  cascade_thresholds: [0.3, 0.6]
+  cascade_thresholds: [0.15]
 
 # Generation settings
 diff_based_generation: true
